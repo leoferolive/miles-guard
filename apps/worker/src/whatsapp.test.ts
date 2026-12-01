@@ -76,19 +76,22 @@ const makeWASocket = vi.fn((): FakeSock => {
   };
 });
 
-// `fetchLatestBaileysVersion` é o await mais "lento" (round-trip de rede) dentro do
+// `resolveWaVersion` é o await mais "lento" (round-trip de rede) dentro do
 // connect(); aqui o tornamos controlável (deferred) para forçar a janela de corrida.
 let pendingVersionResolvers: Array<() => void> = [];
-const fetchLatestBaileysVersion = vi.fn(
+const resolveWaVersion = vi.fn(
   () =>
-    new Promise<{ version: number[] }>((resolve) => {
-      pendingVersionResolvers.push(() => resolve({ version: [2, 3000, 0] }));
+    new Promise<{ version: number[]; source: string }>((resolve) => {
+      pendingVersionResolvers.push(() => resolve({ version: [2, 3000, 0], source: 'wa-web' }));
     }),
 );
 
+vi.mock('./wa-version.js', () => ({
+  resolveWaVersion: () => resolveWaVersion(),
+}));
+
 vi.mock('@whiskeysockets/baileys', () => ({
   DisconnectReason: { loggedOut: 401 },
-  fetchLatestBaileysVersion: () => fetchLatestBaileysVersion(),
   makeWASocket: () => makeWASocket(),
   useMultiFileAuthState: vi.fn(async () => ({ state: {}, saveCreds: vi.fn() })),
 }));
@@ -108,7 +111,7 @@ describe('WhatsAppWorker.connect() — serialização (ADR-0004)', () => {
     sockSeq = 0;
     pendingVersionResolvers = [];
     makeWASocket.mockClear();
-    fetchLatestBaileysVersion.mockClear();
+    resolveWaVersion.mockClear();
   });
 
   afterEach(() => {

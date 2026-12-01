@@ -28,7 +28,6 @@ import {
 import { NOTIFY_CHANNELS } from '@nossoradar/shared';
 import {
   DisconnectReason,
-  fetchLatestBaileysVersion,
   makeWASocket,
   useMultiFileAuthState,
   type BaileysEventMap,
@@ -37,6 +36,7 @@ import {
 } from '@whiskeysockets/baileys';
 
 import { env } from './env.js';
+import { resolveWaVersion } from './wa-version.js';
 import { detectionsCounter, monitoredMessagesCounter, setWhatsappConnectionState } from './metrics.js';
 import { safeExtractOffer } from './offer.js';
 import { formatAlertTime, formatDetectionAlert, TelegramNotifier } from './telegram.js';
@@ -135,11 +135,12 @@ export class WhatsAppWorker {
     setWhatsappConnectionState('connecting');
     await notify(NOTIFY_CHANNELS.connectionState);
 
-    const { version } = await fetchLatestBaileysVersion();
-    console.log(`[worker] usando WhatsApp Web v${version.join('.')}`);
+    // Versão desatualizada → WhatsApp responde 405 antes de QR/sessão (ver wa-version.ts).
+    const { version, source } = await resolveWaVersion();
+    console.log(`[worker] usando WhatsApp Web v${version?.join('.') ?? 'default-da-lib'} (fonte: ${source})`);
 
     const sock = makeWASocket({
-      version,
+      ...(version && { version }),
       auth: state,
       defaultQueryTimeoutMs: 60_000,
       keepAliveIntervalMs: 30_000,
@@ -282,13 +283,14 @@ export class WhatsAppWorker {
           );
           this.scheduleReconnect(delayMs);
         } else {
-          // Esgotou as tentativas de QR: PARA aqui (sem retries infinitos) e marca
+          // Esgotou as tentativas de conexão: PARA aqui (sem retries infinitos) e marca
           // `exhausted`, para o Painel exibir o botão "Gerar novo QR" (requestReconnect).
           await setExhausted();
           setWhatsappConnectionState('disconnected');
           await notify(NOTIFY_CHANNELS.connectionState);
           console.error(
-            '[worker] tentativas de QR esgotadas — aguardando reconexão manual (Gerar novo QR).',
+            `[worker] tentativas de conexão esgotadas (último statusCode=${statusCode ?? 'n/a'}) — ` +
+              'aguardando reconexão manual (Gerar novo QR).',
           );
         }
       }
