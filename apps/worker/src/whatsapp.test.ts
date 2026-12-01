@@ -60,7 +60,7 @@ interface FakeSock {
 const liveSockets = new Set<number>();
 let maxConcurrentLive = 0;
 let sockSeq = 0;
-const makeWASocket = vi.fn((): FakeSock => {
+const makeWASocket = vi.fn((_config?: Record<string, unknown>): FakeSock => {
   sockSeq += 1;
   const id = sockSeq;
   liveSockets.add(id);
@@ -76,20 +76,23 @@ const makeWASocket = vi.fn((): FakeSock => {
   };
 });
 
-// `fetchLatestBaileysVersion` é o await mais "lento" (round-trip de rede) dentro do
+// `resolveWaVersion` é o await mais "lento" (round-trip de rede) dentro do
 // connect(); aqui o tornamos controlável (deferred) para forçar a janela de corrida.
 let pendingVersionResolvers: Array<() => void> = [];
-const fetchLatestBaileysVersion = vi.fn(
+const resolveWaVersion = vi.fn(
   () =>
-    new Promise<{ version: number[] }>((resolve) => {
-      pendingVersionResolvers.push(() => resolve({ version: [2, 3000, 0] }));
+    new Promise<{ version: number[] | undefined; source: string }>((resolve) => {
+      pendingVersionResolvers.push(() => resolve({ version: [2, 3000, 0], source: 'wa-web' }));
     }),
 );
 
+vi.mock('./wa-version.js', () => ({
+  resolveWaVersion: () => resolveWaVersion(),
+}));
+
 vi.mock('@whiskeysockets/baileys', () => ({
   DisconnectReason: { loggedOut: 401 },
-  fetchLatestBaileysVersion: () => fetchLatestBaileysVersion(),
-  makeWASocket: () => makeWASocket(),
+  makeWASocket: (config: Record<string, unknown>) => makeWASocket(config),
   useMultiFileAuthState: vi.fn(async () => ({ state: {}, saveCreds: vi.fn() })),
 }));
 
@@ -108,7 +111,7 @@ describe('WhatsAppWorker.connect() — serialização (ADR-0004)', () => {
     sockSeq = 0;
     pendingVersionResolvers = [];
     makeWASocket.mockClear();
-    fetchLatestBaileysVersion.mockClear();
+    resolveWaVersion.mockClear();
   });
 
   afterEach(() => {
@@ -142,6 +145,26 @@ describe('WhatsAppWorker.connect() — serialização (ADR-0004)', () => {
     expect(makeWASocket).toHaveBeenCalledTimes(2); // dois ciclos, sequenciais
     expect(maxConcurrentLive).toBe(1); // NUNCA dois sockets vivos ao mesmo tempo
     expect(liveSockets.size).toBe(1); // sobra exatamente um (o último)
+  });
+
+  it('passa ao makeWASocket a versão resolvida', async () => {
+    const worker = new WhatsAppWorker();
+    const p = worker.connect();
+    await flush();
+    pendingVersionResolvers.shift()?.();
+    await p;
+
+    expect(makeWASocket).toHaveBeenCalledWith(expect.objectContaining({ version: [2, 3000, 0] }));
+  });
+
+  it('omite `version` quando nenhuma fonte resolveu (default da lib)', async () => {
+    resolveWaVersion.mockImplementationOnce(async () => ({ version: undefined, source: 'bundled' }));
+    const worker = new WhatsAppWorker();
+    await worker.connect();
+
+    const config = makeWASocket.mock.calls[0]?.[0];
+    expect(config).toBeDefined();
+    expect(config).not.toHaveProperty('version');
   });
 
   it('requestReconnect() durante um connect() em voo não cria socket órfão', async () => {
