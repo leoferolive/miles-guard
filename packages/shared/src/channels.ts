@@ -9,6 +9,11 @@ export const NOTIFY_CHANNELS = {
   refreshGroups: 'refresh_groups',
   /** web → worker: tentativas de QR esgotadas; reset e inicie um novo ciclo (novo QR). */
   reconnectRequested: 'reconnect_requested',
+  /**
+   * web → worker: busque mensagens ANTIGAS dos grupos monitorados (histórico on-demand do
+   * WhatsApp). Payload JSON opcional — ver `historySearchRequestSchema`.
+   */
+  historySearchRequested: 'history_search_requested',
   /** worker → web: uma nova Detecção foi gravada. */
   detectionCreated: 'detection_created',
   /** worker → web: status da conexão / QR mudou. */

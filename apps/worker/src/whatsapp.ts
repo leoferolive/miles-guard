@@ -3,16 +3,14 @@ import { join } from 'node:path';
 
 import {
   createMessageFingerprint,
-  getMessageText,
-  keywordAppliesTo,
-  matchKeywords,
   type KeywordRule,
   OFFER_EXTRACTION_VERSION,
   priceInsight,
   type PriceInsight,
-  type WAMessageContent,
 } from '@nossoradar/core';
 import {
+  detectionExistsByMessageId,
+  getLatestDetectionAnchor,
   getPreviousPrices,
   insertDetection,
   listMonitoredGroupsWithKeywords,
@@ -25,7 +23,7 @@ import {
   setQrCode,
   upsertWhatsappGroups,
 } from '@nossoradar/db';
-import { NOTIFY_CHANNELS } from '@nossoradar/shared';
+import { NOTIFY_CHANNELS, type HistorySearchRequest } from '@nossoradar/shared';
 import {
   DisconnectReason,
   makeWASocket,
@@ -40,11 +38,13 @@ import { env } from './env.js';
 import { resolveWaVersion } from './wa-version.js';
 import {
   detectionsCounter,
+  historyMessagesCounter,
   monitoredMessagesCounter,
   setWhatsappConnectionState,
   upsertMessagesCounter,
 } from './metrics.js';
-import { safeExtractOffer } from './offer.js';
+import { HistorySearcher, type HistoryAnchor } from './history-search.js';
+import { evaluateKeywords, extractMessage } from './message-filter.js';
 import { formatAlertTime, formatDetectionAlert, TelegramNotifier } from './telegram.js';
 
 /** Teto para a consulta do histórico de preço: o alerta não espera mais que isso. */
@@ -109,6 +109,35 @@ export class WhatsAppWorker {
    * sobrepondo o manual) entraria nessa janela e abriria uma 2ª conexão à conta.
    */
   private connecting: Promise<void> | null = null;
+  /** Última mensagem vista por grupo monitorado: âncora da busca no histórico. */
+  private readonly lastSeen = new Map<string, HistoryAnchor>();
+  private readonly history = new HistorySearcher({
+    groups: () => [...this.monitored.values()],
+    getAnchor: async (jid) => {
+      const seen = this.lastSeen.get(jid);
+      if (seen) return seen;
+      const row = await getLatestDetectionAnchor(jid);
+      return row
+        ? { id: row.messageId, fromMe: false, timestampMs: row.messageTimestamp.getTime() }
+        : null;
+    },
+    requestPage: async (count, anchor) => {
+      if (!this.sock) throw new Error('socket indisponível');
+      await this.sock.fetchMessageHistory(
+        count,
+        { remoteJid: anchor.jid, id: anchor.id, fromMe: anchor.fromMe },
+        anchor.timestampMs,
+      );
+    },
+    exists: detectionExistsByMessageId,
+    insert: insertDetection,
+    recordOutcome: (jid, outcome) => historyMessagesCounter.inc({ group_jid: jid, outcome }),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref()),
+    now: () => Date.now(),
+    generation: () => this.generation,
+    // Sem payload: o Painel só precisa saber que há detecções novas (nenhuma é "a" nova).
+    onFinished: () => notify(NOTIFY_CHANNELS.detectionCreated),
+  });
 
   constructor() {
     setInterval(() => this.pruneDedup(), 30 * 60 * 1000).unref();
@@ -144,6 +173,7 @@ export class WhatsAppWorker {
   private async doConnect(): Promise<void> {
     this.teardownSocket();
     const gen = ++this.generation;
+    this.history.abort('socket reconectou');
 
     await mkdir(env.WA_SESSION_PATH, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(env.WA_SESSION_PATH);
@@ -175,6 +205,10 @@ export class WhatsAppWorker {
     sock.ev.on('messages.upsert', (u) => {
       if (gen === this.generation) void this.onMessages(u);
     });
+    // Só respostas ON_DEMAND de um job ativo contam; INITIAL/RECENT seguem ignorados.
+    sock.ev.on('messaging-history.set', (e) => {
+      if (gen === this.generation) this.history.onHistorySet(e);
+    });
   }
 
   /**
@@ -191,6 +225,18 @@ export class WhatsAppWorker {
     this.stopped = false;
     console.log('[worker] reconexão manual solicitada — iniciando novo ciclo de QR.');
     await this.connect();
+  }
+
+  /**
+   * Busca em mensagens antigas dos grupos monitorados (NOTIFY history_search_requested).
+   * Roda no socket único do worker; um job por vez (o resto é ignorado com log).
+   */
+  async requestHistorySearch(request: Partial<HistorySearchRequest> = {}): Promise<void> {
+    if (!this.sock) {
+      console.warn('[worker] busca no histórico ignorada: sem conexão WhatsApp ativa.');
+      return;
+    }
+    await this.history.start(request);
   }
 
   /** Sincroniza a lista ao vivo de grupos para o cache `whatsapp_groups` (seleção por JID). */
@@ -321,6 +367,7 @@ export class WhatsAppWorker {
     for (const message of update.messages) {
       try {
         this.recordUpsert(message, update.type, upsertType);
+        this.rememberAnchor(message);
         await this.handleMessage(message);
       } catch (err) {
         console.error('[worker] erro ao processar mensagem:', err);
@@ -357,25 +404,13 @@ export class WhatsAppWorker {
 
     // A partir daqui é grupo MONITORADO: TODO desfecho vira métrica + log (antes,
     // mensagens sem texto extraível ou sem match sumiam sem rastro — bug do IURI).
-    const keys = Object.keys(message.message);
-    const text = getMessageText(message.message as unknown as WAMessageContent);
-
-    if (!text || text.trim().length === 0) {
+    const extracted = extractMessage(message);
+    if (extracted.kind === 'no_text') {
       this.recordOutcome(jid, 'no_text');
-      this.warnNoText(monitored.name, jid, keys, message.key?.id ?? null);
+      this.warnNoText(monitored.name, jid, extracted.keys, message.key?.id ?? null);
       return;
     }
-
-    const participant = message.key?.participant
-      ? message.key.participant.split('@')[0]
-      : undefined;
-    const sender = message.pushName ?? participant ?? null;
-
-    const tsRaw = message.messageTimestamp;
-    const ts = tsRaw ? Number(tsRaw.toString()) : Math.floor(Date.now() / 1000);
-    // Horário em que a mensagem foi postada (null se o WhatsApp não informou) — permite
-    // medir o atraso real entre a postagem e a detecção (detected_at).
-    const messageTimestamp = tsRaw ? new Date(ts * 1000) : null;
+    const { keys, text, sender, ts, messageTimestamp } = extracted;
 
     const fingerprint = createMessageFingerprint(sender ?? 'desconhecido', text, ts);
     if (fingerprint) {
@@ -389,27 +424,23 @@ export class WhatsAppWorker {
       this.dedup.set(fingerprint, Date.now());
     }
 
-    const textual = monitored.keywords.filter((k) => matchKeywords(text, [k.term]).length > 0);
-    if (textual.length === 0) {
+    const verdict = evaluateKeywords(text, monitored.keywords);
+    if (verdict.kind === 'no_match') {
       this.recordOutcome(jid, 'no_match');
       this.logDebug(
         `[worker] sem match em "${monitored.name}" [${keys.join('+')}, ${text.trim().length} chars]: "${preview(text)}"`,
       );
       return;
     }
-
-    // Preço, produto e CATEGORIA (puro, sem I/O). A categoria decide se a Palavra-chave
-    // vale aqui (ex.: x3d só em Processador — gabinete "ideal para 5800x3d" não).
-    const offer = safeExtractOffer(text);
-    const matched = textual.filter((k) => keywordAppliesTo(k, offer.category)).map((k) => k.term);
-    if (matched.length === 0) {
+    if (verdict.kind === 'out_of_category') {
       this.recordOutcome(jid, 'out_of_category');
       // INFO (não debug): é a curadoria cortando algo — precisa ser auditável.
       console.log(
-        `[worker] fora da categoria em "${monitored.name}" [${textual.map((k) => k.term).join(', ')} ≠ ${offer.category}]: "${preview(offer.title ?? text)}"`,
+        `[worker] fora da categoria em "${monitored.name}" [${verdict.textual.map((k) => k.term).join(', ')} ≠ ${verdict.offer.category}]: "${preview(verdict.offer.title ?? text)}"`,
       );
       return;
     }
+    const { matched, offer } = verdict;
     const detectionId = await insertDetection({
       groupJid: jid,
       groupName: monitored.name,
@@ -481,6 +512,17 @@ export class WhatsAppWorker {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /** Guarda a mensagem mais recente de cada grupo monitorado (âncora do histórico). */
+  private rememberAnchor(message: WAMessage): void {
+    const jid = message.key?.remoteJid;
+    const id = message.key?.id;
+    if (!jid || !id || !this.monitored.has(jid) || !message.messageTimestamp) return;
+    const timestampMs = Number(message.messageTimestamp.toString()) * 1000;
+    const current = this.lastSeen.get(jid);
+    if (current && current.timestampMs >= timestampMs) return;
+    this.lastSeen.set(jid, { id, fromMe: message.key?.fromMe ?? false, timestampMs });
   }
 
   /**

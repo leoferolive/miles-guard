@@ -22,6 +22,8 @@ vi.mock('node:fs/promises', () => ({
 vi.mock('@nossoradar/db', () => ({
   insertDetection: vi.fn(async () => 'id'),
   getPreviousPrices: vi.fn(async () => [] as number[]),
+  detectionExistsByMessageId: vi.fn(async () => false),
+  getLatestDetectionAnchor: vi.fn(async () => null),
   listMonitoredGroupsWithKeywords: vi.fn(async () => []),
   markDetectionNotified: vi.fn(async () => undefined),
   notify: vi.fn(async () => undefined),
@@ -35,6 +37,7 @@ vi.mock('@nossoradar/db', () => ({
 
 vi.mock('./metrics.js', () => ({
   detectionsCounter: { inc: vi.fn() },
+  historyMessagesCounter: { inc: vi.fn() },
   monitoredMessagesCounter: { inc: vi.fn() },
   upsertMessagesCounter: { inc: vi.fn() },
   setWhatsappConnectionState: vi.fn(),
