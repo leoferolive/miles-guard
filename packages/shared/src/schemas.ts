@@ -176,3 +176,34 @@ export const statsSchema = z.object({
   ),
 });
 export type Stats = z.infer<typeof statsSchema>;
+
+// --- Busca no histórico de mensagens antigas (NOTIFY history_search_requested, web → worker) ---
+export const HISTORY_SEARCH_DEFAULT_MAX_PAGES = 40;
+export const HISTORY_SEARCH_DEFAULT_SINCE_DAYS = 90;
+
+export const historySearchRequestSchema = z.object({
+  /** Só este grupo (JID `…@g.us`); omitido = todos os Grupos Monitorados. */
+  groupJid: z.string().min(1).optional(),
+  /** Máximo de páginas (50 mensagens cada) por grupo. */
+  maxPages: z.number().int().min(1).max(200).default(HISTORY_SEARCH_DEFAULT_MAX_PAGES),
+  /** Até quantos dias para trás buscar. */
+  sinceDays: z.number().int().min(1).max(365).default(HISTORY_SEARCH_DEFAULT_SINCE_DAYS),
+});
+export type HistorySearchRequest = z.infer<typeof historySearchRequestSchema>;
+
+/**
+ * Interpreta o payload bruto do NOTIFY: vazio → defaults; JSON inválido ou fora do
+ * contrato → `null` (o chamador rejeita com log claro).
+ */
+export function parseHistorySearchPayload(payload: string): HistorySearchRequest | null {
+  let raw: unknown = {};
+  if (payload.trim() !== '') {
+    try {
+      raw = JSON.parse(payload);
+    } catch {
+      return null;
+    }
+  }
+  const parsed = historySearchRequestSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}

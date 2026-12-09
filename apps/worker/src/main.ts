@@ -1,5 +1,5 @@
 import { closeDb, listen } from '@nossoradar/db';
-import { NOTIFY_CHANNELS } from '@nossoradar/shared';
+import { NOTIFY_CHANNELS, parseHistorySearchPayload } from '@nossoradar/shared';
 
 import { backfillOfferExtraction } from './backfill.js';
 import { env } from './env.js';
@@ -29,6 +29,18 @@ async function main(): Promise<void> {
   await listen(NOTIFY_CHANNELS.reconnectRequested, () => {
     console.log('[worker] reconnect_requested');
     void worker.requestReconnect();
+  });
+  await listen(NOTIFY_CHANNELS.historySearchRequested, (payload) => {
+    const request = parseHistorySearchPayload(payload);
+    if (!request) {
+      console.error(
+        '[worker] history_search_requested rejeitado: payload inválido ' +
+          '(esperado JSON {groupJid?, maxPages? 1-200, sinceDays? 1-365} ou vazio).',
+      );
+      return;
+    }
+    console.log(`[worker] history_search_requested recebido: ${JSON.stringify(request)}`);
+    void worker.requestHistorySearch(request);
   });
 
   await worker.connect();

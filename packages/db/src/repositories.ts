@@ -390,6 +390,10 @@ export interface DetectionInput {
   productTitle: string | null;
   category: string | null;
   extractionVersion: number;
+  /** Só para detecções de histórico: horário original (default do banco = agora). */
+  detectedAt?: Date;
+  /** Histórico nunca notifica o Telegram; omitido = false (default do banco). */
+  notifiedTelegram?: boolean;
 }
 
 export async function insertDetection(input: DetectionInput): Promise<string> {
@@ -397,6 +401,41 @@ export async function insertDetection(input: DetectionInput): Promise<string> {
   const row = rows[0];
   if (!row) throw new Error('falha ao inserir detecção');
   return row.id;
+}
+
+/** Já existe detecção desta mensagem (idempotência da busca no histórico)? */
+export async function detectionExistsByMessageId(groupJid: string, messageId: string): Promise<boolean> {
+  const rows = await db
+    .select({ id: detections.id })
+    .from(detections)
+    .where(and(eq(detections.groupJid, groupJid), eq(detections.messageId, messageId)))
+    .limit(1);
+  return rows.length > 0;
+}
+
+/**
+ * Âncora para pedir histórico: a detecção mais recente do grupo com `message_id` e
+ * `message_timestamp` conhecidos (sem coluna `fromMe`: a mensagem pode ter sido da própria conta, pois o
+ * ao vivo não as exclui; o worker tenta `fromMe=false` e, se falhar, `fromMe=true`).
+ */
+export async function getLatestDetectionAnchor(
+  groupJid: string,
+): Promise<{ messageId: string; messageTimestamp: Date } | null> {
+  const rows = await db
+    .select({ messageId: detections.messageId, messageTimestamp: detections.messageTimestamp })
+    .from(detections)
+    .where(
+      and(
+        eq(detections.groupJid, groupJid),
+        isNotNull(detections.messageId),
+        isNotNull(detections.messageTimestamp),
+      ),
+    )
+    .orderBy(desc(detections.messageTimestamp))
+    .limit(1);
+  const row = rows[0];
+  if (!row?.messageId || !row.messageTimestamp) return null;
+  return { messageId: row.messageId, messageTimestamp: row.messageTimestamp };
 }
 
 /**

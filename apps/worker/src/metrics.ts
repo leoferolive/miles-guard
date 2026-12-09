@@ -90,5 +90,17 @@ export const upsertMessagesCounter = new Counter({
   registers: [registry],
 });
 
+/**
+ * Mensagens avaliadas pela busca no histórico (NOTIFY history_search_requested), por grupo e
+ * desfecho. Cardinalidade fechada: `outcome` ∈ detected, duplicate, no_match, out_of_category,
+ * no_text, too_old.
+ */
+export const historyMessagesCounter = new Counter({
+  name: 'nossoradar_worker_history_messages_total',
+  help: 'Mensagens avaliadas pela busca no histórico, por grupo e desfecho.',
+  labelNames: ['group_jid', 'outcome'] as const,
+  registers: [registry],
+});
+
 // Estado inicial: desconectado (antes do primeiro connect()).
 setWhatsappConnectionState('disconnected');
