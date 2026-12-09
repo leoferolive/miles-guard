@@ -29,6 +29,7 @@ import { NOTIFY_CHANNELS } from '@nossoradar/shared';
 import {
   DisconnectReason,
   makeWASocket,
+  WAMessageStubType,
   useMultiFileAuthState,
   type BaileysEventMap,
   type WAMessage,
@@ -37,7 +38,12 @@ import {
 
 import { env } from './env.js';
 import { resolveWaVersion } from './wa-version.js';
-import { detectionsCounter, monitoredMessagesCounter, setWhatsappConnectionState } from './metrics.js';
+import {
+  detectionsCounter,
+  monitoredMessagesCounter,
+  setWhatsappConnectionState,
+  upsertMessagesCounter,
+} from './metrics.js';
 import { safeExtractOffer } from './offer.js';
 import { formatAlertTime, formatDetectionAlert, TelegramNotifier } from './telegram.js';
 
@@ -45,7 +51,18 @@ import { formatAlertTime, formatDetectionAlert, TelegramNotifier } from './teleg
 const PRICE_HISTORY_TIMEOUT_MS = 2_000;
 
 /** Desfecho de uma mensagem de grupo monitorado (para log + métrica). */
-type MessageOutcome = 'detected' | 'no_text' | 'dedup' | 'no_match' | 'out_of_category';
+type MessageOutcome =
+  | 'detected'
+  | 'no_text'
+  | 'dedup'
+  | 'no_match'
+  | 'out_of_category'
+  | 'no_content'
+  | 'decrypt_failed'
+  | 'stub';
+
+/** Tipos de upsert conhecidos do Baileys; o resto vira `other` (cardinalidade fechada). */
+const UPSERT_TYPES = new Set(['notify', 'append']);
 
 /** Prévia curta e single-line do texto para logs (privacidade: nunca o corpo todo). */
 function preview(text: string, max = 40): string {
@@ -300,8 +317,10 @@ export class WhatsAppWorker {
   }
 
   private async onMessages(update: BaileysEventMap['messages.upsert']): Promise<void> {
+    const upsertType = UPSERT_TYPES.has(update.type) ? update.type : 'other';
     for (const message of update.messages) {
       try {
+        this.recordUpsert(message, update.type, upsertType);
         await this.handleMessage(message);
       } catch (err) {
         console.error('[worker] erro ao processar mensagem:', err);
@@ -311,10 +330,30 @@ export class WhatsAppWorker {
 
   private async handleMessage(message: WAMessage): Promise<void> {
     const jid = message.key?.remoteJid;
-    if (!jid || !jid.endsWith('@g.us') || !message.message) return;
+    if (!jid || !jid.endsWith('@g.us')) return;
 
     const monitored = this.monitored.get(jid);
     if (!monitored) return; // grupo não monitorado (maior volume — silencioso por design)
+
+    // Monitorado mas sem conteúdo: antes sumia sem rastro. Três casos distintos:
+    // falha de descriptografia (CIPHERTEXT), notificação de grupo (stub: entrada/saída,
+    // assunto etc., via upsert 'append') e vazio sem stub (inesperado).
+    if (!message.message) {
+      const stubType = message.messageStubType;
+      const outcome: MessageOutcome =
+        stubType === WAMessageStubType.CIPHERTEXT ? 'decrypt_failed' : stubType ? 'stub' : 'no_content';
+      this.recordOutcome(jid, outcome);
+      const msgId = message.key?.id ?? 'n/a';
+      if (outcome === 'stub') {
+        // Sem stubParams: carregam JIDs/telefones de participantes.
+        this.logDebug(`[worker] notificação de grupo em "${monitored.name}" stubType=${stubType} msgId=${msgId}`);
+      } else {
+        // Só no decrypt_failed: o 1º stubParam é o texto de erro do Baileys (pista da causa).
+        const erro = outcome === 'decrypt_failed' ? message.messageStubParameters?.[0] : undefined;
+        this.warnEmpty(monitored.name, jid, outcome, msgId, stubType, message.key?.participant ?? 'n/a', erro);
+      }
+      return;
+    }
 
     // A partir daqui é grupo MONITORADO: TODO desfecho vira métrica + log (antes,
     // mensagens sem texto extraível ou sem match sumiam sem rastro — bug do IURI).
@@ -442,6 +481,47 @@ export class WhatsAppWorker {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Recebimento bruto: conta e loga (só metadados, nunca o texto) toda mensagem de
+   * grupo monitorado que chegou do Baileys, antes de qualquer filtro.
+   */
+  private recordUpsert(message: WAMessage, rawType: string, upsertType: string): void {
+    const jid = message.key?.remoteJid;
+    const group = jid ? this.monitored.get(jid) : undefined;
+    if (!jid || !group) return;
+    upsertMessagesCounter.inc({ group_jid: jid, upsert_type: upsertType });
+    const keys = message.message ? Object.keys(message.message) : [];
+    const stub = message.messageStubType ? ` stub=${message.messageStubType}` : '';
+    console.log(
+      `[worker] recebida em "${group.name}" type=${rawType} id=${message.key?.id ?? 'n/a'}${stub} keys=[${keys.join(', ')}]`,
+    );
+  }
+
+  /**
+   * WARN (throttled 60s por jid+outcome) para mensagem monitorada sem conteúdo
+   * (`decrypt_failed`/`no_content`). Sem stubParams (podem ter telefones), exceto o 1º no decrypt_failed (texto de erro). A métrica
+   * nunca é throttled.
+   */
+  private warnEmpty(
+    groupName: string,
+    jid: string,
+    outcome: MessageOutcome,
+    msgId: string,
+    stubType: number | null | undefined,
+    participant: string,
+    erro?: string,
+  ): void {
+    const throttleKey = `${jid}|${outcome}`;
+    const now = Date.now();
+    if (now - (this.noTextLogThrottle.get(throttleKey) ?? 0) < 60_000) return;
+    this.noTextLogThrottle.set(throttleKey, now);
+    console.warn(
+      `[worker] mensagem sem conteúdo em "${groupName}" (${outcome}) msgId=${msgId} ` +
+        `stubType=${stubType ?? 'n/a'} participant=${participant}` +
+        (erro ? ` erro=${erro.slice(0, 120)}` : ''),
+    );
   }
 
   /** Contabiliza o desfecho de uma mensagem de grupo monitorado (Prometheus). */

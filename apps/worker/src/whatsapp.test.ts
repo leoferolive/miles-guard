@@ -36,6 +36,7 @@ vi.mock('@nossoradar/db', () => ({
 vi.mock('./metrics.js', () => ({
   detectionsCounter: { inc: vi.fn() },
   monitoredMessagesCounter: { inc: vi.fn() },
+  upsertMessagesCounter: { inc: vi.fn() },
   setWhatsappConnectionState: vi.fn(),
 }));
 
@@ -92,6 +93,7 @@ vi.mock('./wa-version.js', () => ({
 
 vi.mock('@whiskeysockets/baileys', () => ({
   DisconnectReason: { loggedOut: 401 },
+  WAMessageStubType: { CIPHERTEXT: 2 },
   makeWASocket: (config: Record<string, unknown>) => makeWASocket(config),
   useMultiFileAuthState: vi.fn(async () => ({ state: {}, saveCreds: vi.fn() })),
 }));
@@ -434,5 +436,144 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
     });
     expect(dbMock.insertDetection).not.toHaveBeenCalled();
     expect(metricsMock.monitoredMessagesCounter.inc).not.toHaveBeenCalled();
+  });
+
+  describe('mensagens sem conteúdo / recebimento bruto (diagnóstico de msgs perdidas)', () => {
+    let warn: ReturnType<typeof vi.spyOn>;
+    let log: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      vi.mocked(metricsMock.upsertMessagesCounter.inc).mockClear();
+      warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    });
+    afterEach(() => {
+      warn.mockRestore();
+      log.mockRestore();
+    });
+
+    function emptyMsg(extra: Record<string, unknown> = {}, id = 'e1'): unknown {
+      return {
+        key: { remoteJid: GROUP_JID, participant: '5511999999999@s.whatsapp.net', id, fromMe: false },
+        messageTimestamp: 1000,
+        ...extra,
+      };
+    }
+
+    function newWorkerOnMessages(): (u: unknown) => Promise<void> {
+      const worker = new WhatsAppWorker();
+      (worker as unknown as { monitored: Map<string, unknown> }).monitored = new Map([
+        [GROUP_JID, { jid: GROUP_JID, name: 'Grupo Teste', enabled: true, keywords: [] }],
+      ]);
+      return (worker as unknown as { onMessages: (u: unknown) => Promise<void> }).onMessages.bind(worker);
+    }
+
+    it('sem message e sem stub conta no_content e loga warn sem stubParams', async () => {
+      const { handle } = newWorkerMonitoring(['monitor']);
+      await handle(emptyMsg({ messageStubParameters: ['5511888888888@s.whatsapp.net'] }));
+
+      expect(dbMock.insertDetection).not.toHaveBeenCalled();
+      expect(metricsMock.monitoredMessagesCounter.inc).toHaveBeenCalledWith({ group_jid: GROUP_JID, outcome: 'no_content' });
+      const line = warn.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(line).toContain('Grupo Teste');
+      expect(line).toContain('e1');
+      expect(line).toContain('5511999999999');
+      expect(line).not.toContain('5511888888888');
+    });
+
+    it('stub CIPHERTEXT conta decrypt_failed e loga warn sem stubParams', async () => {
+      const { handle } = newWorkerMonitoring(['monitor']);
+      await handle(emptyMsg({ messageStubType: 2, messageStubParameters: ['Invalid PreKey ID', '5511888888888'] }));
+      expect(metricsMock.monitoredMessagesCounter.inc).toHaveBeenCalledWith({ group_jid: GROUP_JID, outcome: 'decrypt_failed' });
+      const line = warn.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(line).toContain('stubType=2');
+      expect(line).not.toContain('5511888888888');
+    });
+
+    it('decrypt_failed inclui só o 1º stubParam (erro) no WARN, truncado a 120; no_content não inclui', async () => {
+      const { handle } = newWorkerMonitoring(['monitor']);
+      await handle(
+        emptyMsg({ messageStubType: 2, messageStubParameters: ['No session found to decrypt message', '5511999999999'] }, 'x1'),
+      );
+      const line = warn.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(line).toContain('erro=No session found to decrypt message');
+      expect(line).not.toContain('5511888888888');
+      expect(line.match(/5511999999999/g)).toHaveLength(1); // só o participant, nunca o stubParam
+
+      warn.mockClear();
+      await handle(emptyMsg({ messageStubType: 2, messageStubParameters: ['E'.repeat(300)] }, 'x2'));
+      // throttled (mesmo jid+outcome): força novo WARN com outro worker
+      const { handle: h2 } = newWorkerMonitoring(['monitor']);
+      await h2(emptyMsg({ messageStubType: 2, messageStubParameters: ['E'.repeat(300)] }, 'x3'));
+      expect(String(warn.mock.calls[0]?.[0])).toContain(`erro=${'E'.repeat(120)}`);
+      expect(String(warn.mock.calls[0]?.[0])).not.toContain('E'.repeat(121));
+
+      warn.mockClear();
+      await h2(emptyMsg({ messageStubParameters: ['segredo-no-content'] }, 'x4'));
+      expect(String(warn.mock.calls[0]?.[0])).not.toContain('segredo-no-content');
+      expect(String(warn.mock.calls[0]?.[0])).not.toContain('erro=');
+    });
+
+    it('stub de grupo (messageStubType 27) conta stub, sem WARN', async () => {
+      const { handle } = newWorkerMonitoring(['monitor']);
+      await handle(emptyMsg({ messageStubType: 27, messageStubParameters: ['5511888888888@s.whatsapp.net'] }));
+      expect(metricsMock.monitoredMessagesCounter.inc).toHaveBeenCalledWith({ group_jid: GROUP_JID, outcome: 'stub' });
+      expect(metricsMock.monitoredMessagesCounter.inc).toHaveBeenCalledTimes(1);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('messageStubType 0 é tratado como ausente (no_content)', async () => {
+      const { handle } = newWorkerMonitoring(['monitor']);
+      await handle(emptyMsg({ messageStubType: 0 }));
+      expect(metricsMock.monitoredMessagesCounter.inc).toHaveBeenCalledWith({ group_jid: GROUP_JID, outcome: 'no_content' });
+    });
+
+    it('WARN é throttled por jid+outcome (a métrica não)', async () => {
+      const { handle } = newWorkerMonitoring(['monitor']);
+      await handle(emptyMsg({ messageStubType: 2 }, 'd1'));
+      await handle(emptyMsg({ messageStubType: 2 }, 'd2'));
+      await handle(emptyMsg({}, 'n1'));
+      expect(warn).toHaveBeenCalledTimes(2); // 1 decrypt_failed + 1 no_content
+      const calls = vi.mocked(metricsMock.monitoredMessagesCounter.inc).mock.calls;
+      expect(calls.filter(([l]) => (l as { outcome: string }).outcome === 'decrypt_failed')).toHaveLength(2);
+    });
+
+    it('grupo não monitorado sem message: nenhuma métrica nem warn', async () => {
+      const { handle } = newWorkerMonitoring(['monitor']);
+      await handle({ key: { remoteJid: '999@g.us', id: 'x' }, messageStubType: 2 });
+      expect(metricsMock.monitoredMessagesCounter.inc).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('onMessages conta upsert por type só para monitorados, loga recebimento sem texto e inclui stub=', async () => {
+      const onMessages = newWorkerOnMessages();
+      await onMessages({
+        type: 'append',
+        messages: [
+          groupMsg({ conversation: 'SEGREDO123 oferta' }, 'a1'),
+          { key: { remoteJid: '999@g.us', id: 'z' }, message: { conversation: 'oi' } },
+          emptyMsg({ messageStubType: 27 }, 'st1'),
+        ],
+      });
+      await onMessages({ type: 'estranho', messages: [groupMsg({ conversation: 'oi' }, 'a2')] });
+
+      const inc = vi.mocked(metricsMock.upsertMessagesCounter.inc);
+      expect(inc).toHaveBeenCalledTimes(3);
+      expect(inc).toHaveBeenNthCalledWith(1, { group_jid: GROUP_JID, upsert_type: 'append' });
+      expect(inc).toHaveBeenNthCalledWith(3, { group_jid: GROUP_JID, upsert_type: 'other' });
+      const logs = log.mock.calls.map((c) => String(c[0]));
+      const recv = logs.filter((l) => l.includes('recebida em "Grupo Teste"'));
+      expect(recv.some((l) => l.includes('type=append') && l.includes('id=a1') && l.includes('conversation'))).toBe(true);
+      expect(recv.some((l) => l.includes('id=st1') && l.includes('stub=27'))).toBe(true);
+      expect(recv.some((l) => l.includes('SEGREDO123'))).toBe(false);
+    });
+
+    it('mensagem sem key em onMessages não quebra o lote', async () => {
+      const onMessages = newWorkerOnMessages();
+      await expect(
+        onMessages({ type: 'notify', messages: [{ message: { conversation: 'x' } }, groupMsg({ conversation: 'y' }, 'k2')] }),
+      ).resolves.toBeUndefined();
+      expect(metricsMock.upsertMessagesCounter.inc).toHaveBeenCalledTimes(1);
+    });
   });
 });
