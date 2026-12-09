@@ -142,6 +142,31 @@ describe('HistorySearcher', () => {
     expect(h.deps.onFinished).toHaveBeenCalledTimes(1);
   });
 
+  it('messageTimestamp como Long (protobuf real) vira Date correta e respeita sinceDays', async () => {
+    const decode = (id: string, tsSec: number): WAMessage =>
+      proto.WebMessageInfo.decode(
+        proto.WebMessageInfo.encode({
+          key: { remoteJid: JID, id, fromMe: false },
+          messageTimestamp: tsSec,
+          message: { conversation: NVME },
+        }).finish(),
+      ) as unknown as WAMessage;
+    const recent = decode('L1', Math.floor((NOW - 2 * DAY) / 1000));
+    expect(typeof recent.messageTimestamp).toBe('object'); // Long, não number
+    h.pages.push([recent, decode('L2', Math.floor((NOW - 200 * DAY) / 1000))]);
+    await h.searcher.start({ sinceDays: 30 });
+    expect(h.inserted.map((i) => i.messageId)).toEqual(['L1']);
+    expect(h.inserted[0]!.detectedAt?.getTime()).toBe(Math.floor((NOW - 2 * DAY) / 1000) * 1000);
+    expect(h.outcomes).toEqual(['detected', 'too_old']);
+  });
+
+  it('groupJid não monitorado: nada é pedido nem gravado', async () => {
+    await h.searcher.start({ groupJid: '999@g.us' });
+    expect(h.requests).toHaveLength(0);
+    expect(h.inserted).toHaveLength(0);
+    expect(h.searcher.isRunning).toBe(false);
+  });
+
   it('é idempotente: mensagem já detectada vira duplicate', async () => {
     h.state.existing.add('N1');
     h.pages.push([msg('N1', NOW - DAY, NVME), msg('N2', NOW - 2 * DAY, NVME)], []);
