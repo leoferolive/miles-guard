@@ -58,7 +58,8 @@ type MessageOutcome =
   | 'no_match'
   | 'out_of_category'
   | 'no_content'
-  | 'decrypt_failed';
+  | 'decrypt_failed'
+  | 'stub';
 
 /** Tipos de upsert conhecidos do Baileys; o resto vira `other` (cardinalidade fechada). */
 const UPSERT_TYPES = new Set(['notify', 'append']);
@@ -243,7 +244,9 @@ export class WhatsAppWorker {
 
   private async clearSession(): Promise<void> {
     const entries = await readdir(env.WA_SESSION_PATH);
-    await Promise.all(entries.map((entry) => rm(join(env.WA_SESSION_PATH, entry), { recursive: true, force: true })));
+    await Promise.all(
+      entries.map((entry) => rm(join(env.WA_SESSION_PATH, entry), { recursive: true, force: true })),
+    );
   }
 
   private async onConnectionUpdate(update: BaileysEventMap['connection.update']): Promise<void> {
@@ -274,8 +277,8 @@ export class WhatsAppWorker {
         setWhatsappConnectionState('disconnected');
         await notify(NOTIFY_CHANNELS.connectionState);
 
-        const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output
-          ?.statusCode;
+        const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)
+          ?.output?.statusCode;
         console.log(`[worker] conexão fechada (statusCode=${statusCode ?? 'n/a'}).`);
 
         if (this.stopped) return;
@@ -332,18 +335,21 @@ export class WhatsAppWorker {
     const monitored = this.monitored.get(jid);
     if (!monitored) return; // grupo não monitorado (maior volume — silencioso por design)
 
-    // Monitorado mas sem conteúdo (stub/falha de descriptografia): antes sumia sem rastro.
+    // Monitorado mas sem conteúdo: antes sumia sem rastro. Três casos distintos:
+    // falha de descriptografia (CIPHERTEXT), notificação de grupo (stub: entrada/saída,
+    // assunto etc., via upsert 'append') e vazio sem stub (inesperado).
     if (!message.message) {
-      const decryptFailed = message.messageStubType === WAMessageStubType.CIPHERTEXT;
-      this.recordOutcome(jid, decryptFailed ? 'decrypt_failed' : 'no_content');
-      const participant = message.key?.participant ?? 'n/a';
-      const params = message.messageStubParameters?.length
-        ? ` stubParams=[${message.messageStubParameters.join(', ')}]`
-        : '';
-      console.warn(
-        `[worker] mensagem sem conteúdo em "${monitored.name}" (${decryptFailed ? 'falha de descriptografia' : 'sem message'}) ` +
-          `msgId=${message.key?.id ?? 'n/a'} stubType=${message.messageStubType ?? 'n/a'}${params} participant=${participant}`,
-      );
+      const stubType = message.messageStubType;
+      const outcome: MessageOutcome =
+        stubType === WAMessageStubType.CIPHERTEXT ? 'decrypt_failed' : stubType ? 'stub' : 'no_content';
+      this.recordOutcome(jid, outcome);
+      const msgId = message.key?.id ?? 'n/a';
+      if (outcome === 'stub') {
+        // Sem stubParams: carregam JIDs/telefones de participantes.
+        this.logDebug(`[worker] notificação de grupo em "${monitored.name}" stubType=${stubType} msgId=${msgId}`);
+      } else {
+        this.warnEmpty(monitored.name, jid, outcome, msgId, stubType, message.key?.participant ?? 'n/a');
+      }
       return;
     }
 
@@ -358,7 +364,9 @@ export class WhatsAppWorker {
       return;
     }
 
-    const participant = message.key?.participant ? message.key.participant.split('@')[0] : undefined;
+    const participant = message.key?.participant
+      ? message.key.participant.split('@')[0]
+      : undefined;
     const sender = message.pushName ?? participant ?? null;
 
     const tsRaw = message.messageTimestamp;
@@ -371,7 +379,9 @@ export class WhatsAppWorker {
     if (fingerprint) {
       if (this.dedup.has(fingerprint)) {
         this.recordOutcome(jid, 'dedup');
-        this.logDebug(`[worker] dedup em "${monitored.name}" [${keys.join('+')}]: "${preview(text)}"`);
+        this.logDebug(
+          `[worker] dedup em "${monitored.name}" [${keys.join('+')}]: "${preview(text)}"`,
+        );
         return;
       }
       this.dedup.set(fingerprint, Date.now());
@@ -421,10 +431,7 @@ export class WhatsAppWorker {
     const time = formatAlertTime(new Date(ts * 1000));
     const price =
       offer.price !== null
-        ? {
-            current: offer.price,
-            insight: await this.loadPriceInsight(offer.price, offer.productKey, detectionId),
-          }
+        ? { current: offer.price, insight: await this.loadPriceInsight(offer.price, offer.productKey, detectionId) }
         : undefined;
     const historyUrl =
       env.PUBLIC_URL && offer.productKey && offer.price !== null
@@ -484,8 +491,32 @@ export class WhatsAppWorker {
     if (!jid || !group) return;
     upsertMessagesCounter.inc({ group_jid: jid, upsert_type: upsertType });
     const keys = message.message ? Object.keys(message.message) : [];
+    const stub = message.messageStubType ? ` stub=${message.messageStubType}` : '';
     console.log(
-      `[worker] recebida em "${group.name}" type=${rawType} id=${message.key?.id ?? 'n/a'} keys=[${keys.join(', ')}]`,
+      `[worker] recebida em "${group.name}" type=${rawType} id=${message.key?.id ?? 'n/a'}${stub} keys=[${keys.join(', ')}]`,
+    );
+  }
+
+  /**
+   * WARN (throttled 60s por jid+outcome) para mensagem monitorada sem conteúdo
+   * (`decrypt_failed`/`no_content`). Sem stubParams: podem ter telefones. A métrica
+   * nunca é throttled.
+   */
+  private warnEmpty(
+    groupName: string,
+    jid: string,
+    outcome: MessageOutcome,
+    msgId: string,
+    stubType: number | null | undefined,
+    participant: string,
+  ): void {
+    const throttleKey = `${jid}|${outcome}`;
+    const now = Date.now();
+    if (now - (this.noTextLogThrottle.get(throttleKey) ?? 0) < 60_000) return;
+    this.noTextLogThrottle.set(throttleKey, now);
+    console.warn(
+      `[worker] mensagem sem conteúdo em "${groupName}" (${outcome}) msgId=${msgId} ` +
+        `stubType=${stubType ?? 'n/a'} participant=${participant}`,
     );
   }
 

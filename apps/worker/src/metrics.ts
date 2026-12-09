@@ -58,14 +58,16 @@ export const detectionsCounter = new Counter({
  * Mensagens recebidas de grupos MONITORADOS, por grupo e desfecho. Torna visível
  * a perda silenciosa: `no_text` (formato não mapeado / só-mídia), `no_match`
  * (texto sem keyword), `dedup` (reenvio colapsado), `detected`, `no_content`
- * (chegou sem `message` — stub/placeholder do Baileys) e `decrypt_failed` (idem,
- * mas com `messageStubType` = CIPHERTEXT: falha de descriptografia, ex. sessão
- * Signal desatualizada; a oferta se perde até o WhatsApp reenviar). A razão
+ * (chegou sem `message` e sem stub — inesperado), `stub` (notificação de grupo:
+ * entrada/saída, assunto etc., `messageStubType` ≠ CIPHERTEXT; não é perda) e
+ * `decrypt_failed` (`messageStubType` = CIPHERTEXT: falha de descriptografia). Atenção:
+ * `decrypt_failed` pode ser seguido por um desfecho normal com o MESMO msgId (reenvio
+ * do celular), então não some-o como mensagens perdidas. A razão
  * detected/total por grupo mede a eficácia das keywords; `no_text` alto sinaliza
  * um formato de mensagem que o `getMessageText` ainda não extrai.
  *
  * Cardinalidade controlada: `group_jid` é uma lista fechada (poucos monitorados) e
- * `outcome` tem 7 valores fixos (out_of_category = curadoria por categoria cortou). O tipo da mensagem (Object.keys) vai só no log.
+ * `outcome` tem 8 valores fixos (out_of_category = curadoria por categoria cortou). O tipo da mensagem (Object.keys) vai só no log.
  */
 export const monitoredMessagesCounter = new Counter({
   name: 'nossoradar_worker_monitored_messages_total',
