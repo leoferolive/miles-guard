@@ -483,11 +483,35 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
 
     it('stub CIPHERTEXT conta decrypt_failed e loga warn sem stubParams', async () => {
       const { handle } = newWorkerMonitoring(['monitor']);
-      await handle(emptyMsg({ messageStubType: 2, messageStubParameters: ['Invalid PreKey ID 5511888888888'] }));
+      await handle(emptyMsg({ messageStubType: 2, messageStubParameters: ['Invalid PreKey ID', '5511888888888'] }));
       expect(metricsMock.monitoredMessagesCounter.inc).toHaveBeenCalledWith({ group_jid: GROUP_JID, outcome: 'decrypt_failed' });
       const line = warn.mock.calls.map((c) => String(c[0])).join('\n');
       expect(line).toContain('stubType=2');
       expect(line).not.toContain('5511888888888');
+    });
+
+    it('decrypt_failed inclui só o 1º stubParam (erro) no WARN, truncado a 120; no_content não inclui', async () => {
+      const { handle } = newWorkerMonitoring(['monitor']);
+      await handle(
+        emptyMsg({ messageStubType: 2, messageStubParameters: ['No session found to decrypt message', '5511999999999'] }, 'x1'),
+      );
+      const line = warn.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(line).toContain('erro=No session found to decrypt message');
+      expect(line).not.toContain('5511888888888');
+      expect(line.match(/5511999999999/g)).toHaveLength(1); // só o participant, nunca o stubParam
+
+      warn.mockClear();
+      await handle(emptyMsg({ messageStubType: 2, messageStubParameters: ['E'.repeat(300)] }, 'x2'));
+      // throttled (mesmo jid+outcome): força novo WARN com outro worker
+      const { handle: h2 } = newWorkerMonitoring(['monitor']);
+      await h2(emptyMsg({ messageStubType: 2, messageStubParameters: ['E'.repeat(300)] }, 'x3'));
+      expect(String(warn.mock.calls[0]?.[0])).toContain(`erro=${'E'.repeat(120)}`);
+      expect(String(warn.mock.calls[0]?.[0])).not.toContain('E'.repeat(121));
+
+      warn.mockClear();
+      await h2(emptyMsg({ messageStubParameters: ['segredo-no-content'] }, 'x4'));
+      expect(String(warn.mock.calls[0]?.[0])).not.toContain('segredo-no-content');
+      expect(String(warn.mock.calls[0]?.[0])).not.toContain('erro=');
     });
 
     it('stub de grupo (messageStubType 27) conta stub, sem WARN', async () => {

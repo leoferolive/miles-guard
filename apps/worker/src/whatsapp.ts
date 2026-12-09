@@ -348,7 +348,9 @@ export class WhatsAppWorker {
         // Sem stubParams: carregam JIDs/telefones de participantes.
         this.logDebug(`[worker] notificação de grupo em "${monitored.name}" stubType=${stubType} msgId=${msgId}`);
       } else {
-        this.warnEmpty(monitored.name, jid, outcome, msgId, stubType, message.key?.participant ?? 'n/a');
+        // Só no decrypt_failed: o 1º stubParam é o texto de erro do Baileys (pista da causa).
+        const erro = outcome === 'decrypt_failed' ? message.messageStubParameters?.[0] : undefined;
+        this.warnEmpty(monitored.name, jid, outcome, msgId, stubType, message.key?.participant ?? 'n/a', erro);
       }
       return;
     }
@@ -499,7 +501,7 @@ export class WhatsAppWorker {
 
   /**
    * WARN (throttled 60s por jid+outcome) para mensagem monitorada sem conteúdo
-   * (`decrypt_failed`/`no_content`). Sem stubParams: podem ter telefones. A métrica
+   * (`decrypt_failed`/`no_content`). Sem stubParams (podem ter telefones), exceto o 1º no decrypt_failed (texto de erro). A métrica
    * nunca é throttled.
    */
   private warnEmpty(
@@ -509,6 +511,7 @@ export class WhatsAppWorker {
     msgId: string,
     stubType: number | null | undefined,
     participant: string,
+    erro?: string,
   ): void {
     const throttleKey = `${jid}|${outcome}`;
     const now = Date.now();
@@ -516,7 +519,8 @@ export class WhatsAppWorker {
     this.noTextLogThrottle.set(throttleKey, now);
     console.warn(
       `[worker] mensagem sem conteúdo em "${groupName}" (${outcome}) msgId=${msgId} ` +
-        `stubType=${stubType ?? 'n/a'} participant=${participant}`,
+        `stubType=${stubType ?? 'n/a'} participant=${participant}` +
+        (erro ? ` erro=${erro.slice(0, 120)}` : ''),
     );
   }
 
