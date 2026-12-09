@@ -113,7 +113,7 @@ export class HistorySearcher {
   private running = false;
   private pending: PendingPage | null = null;
   private abortReason: string | null = null;
-  /** Fingerprints (sender+texto+ts) vistos NESTE job — reposts idênticos contam como duplicate. */
+  /** Fingerprints (sender+texto+ts) vistos NO GRUPO em curso — reposts idênticos contam como duplicate. */
   private fingerprints = new Set<string>();
 
   constructor(private readonly deps: HistorySearchDeps) {}
@@ -230,6 +230,9 @@ export class HistorySearcher {
     );
     const cutoffMs = this.deps.now() - sinceDays * 24 * 60 * 60 * 1000;
     let reason: StopReason = 'max_pages';
+    let retriedFromMe = false;
+    // Dedup por fingerprint é POR GRUPO: o mesmo crosspost em outro grupo (outras keywords) vale.
+    this.fingerprints = new Set();
 
     for (let page = 1; page <= maxPages; page++) {
       if (this.stopRequested(generation)) {
@@ -253,6 +256,25 @@ export class HistorySearcher {
         this.deps.sleep(HISTORY_PAGE_TIMEOUT_MS).then(() => 'timeout' as const),
       ]);
       this.pending = null;
+      // Âncora do BANCO: não sabemos se a mensagem era da própria conta (sem coluna fromMe) e
+      // o pedido usa fromMe=false. Se o 1º pedido não rendeu nada, tenta UMA vez com fromMe=true.
+      const firstPage = summary.pages === 0;
+      if (
+        firstPage &&
+        !retriedFromMe &&
+        anchor.source === 'db' &&
+        !anchor.fromMe &&
+        (result === 'timeout' || (Array.isArray(result) && result.length === 0))
+      ) {
+        retriedFromMe = true;
+        anchor = { ...anchor, fromMe: true };
+        console.log(
+          `[worker] histórico "${group.name}": âncora do banco sem resposta (${result === 'timeout' ? 'timeout' : 'vazia'}) — ` +
+            'tentando de novo com fromMe=true (a mensagem pode ser da própria conta).',
+        );
+        page--;
+        continue;
+      }
       if (result === 'timeout') {
         console.warn(`[worker] histórico: sem resposta em ${HISTORY_PAGE_TIMEOUT_MS / 1000}s em "${group.name}".`);
         reason = 'timeout';

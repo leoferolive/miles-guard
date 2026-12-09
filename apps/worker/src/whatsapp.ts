@@ -120,7 +120,8 @@ export class WhatsAppWorker {
       if (seen) return { ...seen, source: 'memory' };
       const row = await getLatestDetectionAnchor(jid);
       return row
-        ? { id: row.messageId, fromMe: false, timestampMs: row.messageTimestamp.getTime(), source: 'db' }
+        ? // fromMe desconhecido no banco: começa com false; o HistorySearcher tenta true se falhar.
+          { id: row.messageId, fromMe: false, timestampMs: row.messageTimestamp.getTime(), source: 'db' }
         : null;
     },
     requestPage: async (count, anchor) => {

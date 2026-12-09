@@ -209,6 +209,56 @@ describe('HistorySearcher', () => {
     expect(h.inserted.map((i) => i.messageId)).toEqual(['R1']);
   });
 
+  it('crosspost idêntico em outro grupo não é descartado pelo dedup (escopo por grupo)', async () => {
+    const JID_B = '120363361211687606@g.us';
+    const h2 = setup();
+    h2.deps.groups = () => [
+      { jid: JID, name: 'A', keywords: [{ term: 'ryzen', categories: [] }] },
+      { jid: JID_B, name: 'B', keywords: [{ term: 'nvme', categories: [] }] },
+    ];
+    h2.deps.requestPage = async (_c, a) => {
+      h2.requests.push({ count: 50, anchor: a });
+      const first = h2.requests.length % 2 === 1;
+      queueMicrotask(() =>
+        h2.searcher.onHistorySet({
+          messages: first ? [msg('X', NOW - DAY, NVME, a.jid)] : [],
+          syncType: HISTORY_SYNC_ON_DEMAND,
+        }),
+      );
+    };
+    h2.searcher = new HistorySearcher(h2.deps);
+    await h2.searcher.start({ maxPages: 3 });
+    expect(h2.outcomes).toEqual(['no_match', 'detected']);
+    expect(h2.inserted.map((i) => i.groupJid)).toEqual([JID_B]);
+  });
+
+  describe('âncora do banco e fromMe', () => {
+    const dbAnchor = { id: 'DB1', fromMe: false, timestampMs: NOW, source: 'db' as const };
+
+    it('1º pedido vazio com âncora do banco: tenta uma vez com fromMe=true', async () => {
+      const h2 = setup({ anchor: dbAnchor });
+      h2.pages.push([], [msg('P1', NOW - DAY, NVME)], []);
+      await h2.searcher.start({ maxPages: 5 });
+      expect(h2.requests.map((r) => r.anchor.fromMe)).toEqual([false, true, false]);
+      expect(h2.inserted.map((i) => i.messageId)).toEqual(['P1']);
+    });
+
+    it('timeout com âncora do banco: retenta com fromMe=true e desiste se falhar de novo', async () => {
+      const h2 = setup({ anchor: dbAnchor });
+      h2.pages.push('silence', 'silence');
+      await h2.searcher.start();
+      expect(h2.requests.map((r) => r.anchor.fromMe)).toEqual([false, true]);
+    });
+
+    it('âncora da memória não retenta (usa o fromMe real)', async () => {
+      const h2 = setup({ anchor: { id: 'M1', fromMe: true, timestampMs: NOW, source: 'memory' } });
+      h2.pages.push([]);
+      await h2.searcher.start();
+      expect(h2.requests).toHaveLength(1);
+      expect(h2.requests[0]?.anchor.fromMe).toBe(true);
+    });
+  });
+
   it('groupJid não monitorado: nada é pedido nem gravado', async () => {
     await h.searcher.start({ groupJid: '999@g.us' });
     expect(h.requests).toHaveLength(0);

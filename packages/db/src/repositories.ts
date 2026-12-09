@@ -415,7 +415,8 @@ export async function detectionExistsByMessageId(groupJid: string, messageId: st
 
 /**
  * Âncora para pedir histórico: a detecção mais recente do grupo com `message_id` e
- * `message_timestamp` conhecidos (mensagem de terceiros, `fromMe=false`).
+ * `message_timestamp` conhecidos (sem coluna `fromMe`: a mensagem pode ter sido da própria conta, pois o
+ * ao vivo não as exclui; o worker tenta `fromMe=false` e, se falhar, `fromMe=true`).
  */
 export async function getLatestDetectionAnchor(
   groupJid: string,
