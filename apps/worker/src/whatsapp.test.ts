@@ -193,6 +193,40 @@ describe('WhatsAppWorker.connect() — serialização (ADR-0004)', () => {
   });
 });
 
+describe('WhatsAppWorker.requestHistorySearch() — exige conexão aberta', () => {
+  it('ignora com log sem conexão aberta e roda depois do evento open', async () => {
+    liveSockets.clear();
+    pendingVersionResolvers = [];
+    makeWASocket.mockClear();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const worker = new WhatsAppWorker();
+    const p = worker.connect();
+    await flush();
+    pendingVersionResolvers.forEach((r) => r());
+    await p;
+
+    await worker.requestHistorySearch({});
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('sem conexão WhatsApp ativa'));
+
+    const sock = makeWASocket.mock.results[0]!.value as FakeSock;
+    const onUpdate = sock.ev.on.mock.calls.find((c) => c[0] === 'connection.update')![1] as (u: unknown) => void;
+    onUpdate({ connection: 'open' });
+    await flush();
+    await worker.requestHistorySearch({});
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('nenhum grupo monitorado'));
+
+    onUpdate({ connection: 'close' });
+    await flush();
+    warn.mockClear();
+    await worker.requestHistorySearch({});
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('sem conexão WhatsApp ativa'));
+    worker.stop();
+    log.mockRestore();
+    warn.mockRestore();
+  });
+});
+
 describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de texto)', () => {
   const GROUP_JID = '120363000000000000@g.us';
 

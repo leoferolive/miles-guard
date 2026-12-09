@@ -109,21 +109,23 @@ export class WhatsAppWorker {
    * sobrepondo o manual) entraria nessa janela e abriria uma 2ª conexão à conta.
    */
   private connecting: Promise<void> | null = null;
+  /** Conexão WhatsApp efetivamente aberta (evento `open`); pré-requisito da busca no histórico. */
+  private connectionOpen = false;
   /** Última mensagem vista por grupo monitorado: âncora da busca no histórico. */
   private readonly lastSeen = new Map<string, HistoryAnchor>();
   private readonly history = new HistorySearcher({
     groups: () => [...this.monitored.values()],
     getAnchor: async (jid) => {
       const seen = this.lastSeen.get(jid);
-      if (seen) return seen;
+      if (seen) return { ...seen, source: 'memory' };
       const row = await getLatestDetectionAnchor(jid);
       return row
-        ? { id: row.messageId, fromMe: false, timestampMs: row.messageTimestamp.getTime() }
+        ? { id: row.messageId, fromMe: false, timestampMs: row.messageTimestamp.getTime(), source: 'db' }
         : null;
     },
     requestPage: async (count, anchor) => {
       if (!this.sock) throw new Error('socket indisponível');
-      await this.sock.fetchMessageHistory(
+      return this.sock.fetchMessageHistory(
         count,
         { remoteJid: anchor.jid, id: anchor.id, fromMe: anchor.fromMe },
         anchor.timestampMs,
@@ -133,6 +135,7 @@ export class WhatsAppWorker {
     insert: insertDetection,
     recordOutcome: (jid, outcome) => historyMessagesCounter.inc({ group_jid: jid, outcome }),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref()),
+    debug: (msg) => this.logDebug(msg),
     now: () => Date.now(),
     generation: () => this.generation,
     // Sem payload: o Painel só precisa saber que há detecções novas (nenhuma é "a" nova).
@@ -174,6 +177,7 @@ export class WhatsAppWorker {
     this.teardownSocket();
     const gen = ++this.generation;
     this.history.abort('socket reconectou');
+    this.connectionOpen = false;
 
     await mkdir(env.WA_SESSION_PATH, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(env.WA_SESSION_PATH);
@@ -232,7 +236,7 @@ export class WhatsAppWorker {
    * Roda no socket único do worker; um job por vez (o resto é ignorado com log).
    */
   async requestHistorySearch(request: Partial<HistorySearchRequest> = {}): Promise<void> {
-    if (!this.sock) {
+    if (!this.sock || !this.connectionOpen) {
       console.warn('[worker] busca no histórico ignorada: sem conexão WhatsApp ativa.');
       return;
     }
@@ -259,6 +263,7 @@ export class WhatsAppWorker {
 
   stop(): void {
     this.stopped = true;
+    this.history.abort('worker encerrando');
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -307,6 +312,7 @@ export class WhatsAppWorker {
       }
 
       if (connection === 'open') {
+        this.connectionOpen = true;
         this.reconnectAttempts = 0;
         await setConnected();
         setWhatsappConnectionState('connected');
@@ -319,6 +325,8 @@ export class WhatsAppWorker {
       }
 
       if (connection === 'close') {
+        this.connectionOpen = false;
+        this.history.abort('conexão fechou');
         await setDisconnected();
         setWhatsappConnectionState('disconnected');
         await notify(NOTIFY_CHANNELS.connectionState);

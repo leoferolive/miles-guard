@@ -160,6 +160,55 @@ describe('HistorySearcher', () => {
     expect(h.outcomes).toEqual(['detected', 'too_old']);
   });
 
+  it('resposta atrasada de outro grupo não encerra o pedido em voo (A deu timeout, B segue)', async () => {
+    const JID_B = '120363361211687606@g.us';
+    const h2 = setup();
+    h2.deps.groups = () => [
+      { jid: JID, name: 'A', keywords: [{ term: 'nvme', categories: [] }] },
+      { jid: JID_B, name: 'B', keywords: [{ term: 'nvme', categories: [] }] },
+    ];
+    let calls = 0;
+    h2.deps.requestPage = async (_c, a) => {
+      calls++;
+      h2.requests.push({ count: 50, anchor: a });
+      if (a.jid === JID) {
+        h2.timeoutNext = true; // A: sem resposta → timeout
+        return;
+      }
+      if (calls === 2) {
+        // resposta ATRASADA de A chega com o pedido de B em voo, depois a de B
+        queueMicrotask(() => {
+          h2.searcher.onHistorySet({ messages: [msg('late-A', NOW - DAY, NVME, JID)], syncType: HISTORY_SYNC_ON_DEMAND });
+          h2.searcher.onHistorySet({ messages: [msg('B1', NOW - DAY, NVME, JID_B)], syncType: HISTORY_SYNC_ON_DEMAND });
+        });
+      } else {
+        queueMicrotask(() => h2.searcher.onHistorySet({ messages: [], syncType: HISTORY_SYNC_ON_DEMAND }));
+      }
+    };
+    h2.searcher = new HistorySearcher(h2.deps);
+    await h2.searcher.start({ maxPages: 5 });
+    expect(h2.inserted.map((i) => i.messageId)).toEqual(['B1']);
+  });
+
+  it('descarta mensagens mais novas que a âncora (não são desta página)', async () => {
+    h.pages.push([msg('NEW', NOW + DAY, NVME)]);
+    h.deps.requestPage = async () => {
+      queueMicrotask(() => {
+        h.searcher.onHistorySet({ messages: [msg('NEW', NOW + DAY, NVME)], syncType: HISTORY_SYNC_ON_DEMAND });
+        h.searcher.onHistorySet({ messages: [msg('OLD', NOW - DAY, NVME)], syncType: HISTORY_SYNC_ON_DEMAND });
+      });
+    };
+    await h.searcher.start({ maxPages: 1 });
+    expect(h.inserted.map((i) => i.messageId)).toEqual(['OLD']);
+  });
+
+  it('reposts idênticos (sender+texto+ts) no mesmo job contam como duplicate', async () => {
+    h.pages.push([msg('R1', NOW - DAY, NVME), msg('R2', NOW - DAY, NVME)], []);
+    await h.searcher.start();
+    expect(h.outcomes).toEqual(['detected', 'duplicate']);
+    expect(h.inserted.map((i) => i.messageId)).toEqual(['R1']);
+  });
+
   it('groupJid não monitorado: nada é pedido nem gravado', async () => {
     await h.searcher.start({ groupJid: '999@g.us' });
     expect(h.requests).toHaveLength(0);

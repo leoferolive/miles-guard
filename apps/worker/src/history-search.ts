@@ -1,4 +1,4 @@
-import { OFFER_EXTRACTION_VERSION, type KeywordRule } from '@nossoradar/core';
+import { createMessageFingerprint, OFFER_EXTRACTION_VERSION, type KeywordRule } from '@nossoradar/core';
 import type { DetectionInput } from '@nossoradar/db';
 import { HISTORY_SEARCH_DEFAULT_MAX_PAGES, HISTORY_SEARCH_DEFAULT_SINCE_DAYS } from '@nossoradar/shared';
 import type { WAMessage } from '@whiskeysockets/baileys';
@@ -29,6 +29,8 @@ export interface HistoryAnchor {
   id: string;
   fromMe: boolean;
   timestampMs: number;
+  /** De onde veio a âncora inicial (log): memória = mensagem vista ao vivo; banco = última detecção. */
+  source?: 'memory' | 'db';
 }
 
 export interface HistoryGroup {
@@ -56,7 +58,9 @@ export interface HistorySearchDeps {
   /** Âncora inicial do grupo (memória → banco); null = sem âncora. */
   getAnchor(jid: string): Promise<HistoryAnchor | null>;
   /** Pede ao celular `count` mensagens anteriores à âncora (resposta vem em `onHistorySet`). */
-  requestPage(count: number, anchor: HistoryAnchor & { jid: string }): Promise<void>;
+  requestPage(count: number, anchor: HistoryAnchor & { jid: string }): Promise<string | null | void>;
+  /** Log só em LOG_LEVEL=debug (correlação de ids). Opcional. */
+  debug?(msg: string): void;
   exists(jid: string, messageId: string): Promise<boolean>;
   insert(input: DetectionInput): Promise<string>;
   recordOutcome(jid: string, outcome: HistoryOutcome): void;
@@ -81,6 +85,8 @@ interface GroupSummary {
 
 interface PendingPage {
   jid: string;
+  /** Âncora do pedido em voo: mensagens mais novas que ela não pertencem a esta página. */
+  anchorMs: number;
   resolve(messages: WAMessage[] | 'aborted'): void;
 }
 
@@ -107,6 +113,8 @@ export class HistorySearcher {
   private running = false;
   private pending: PendingPage | null = null;
   private abortReason: string | null = null;
+  /** Fingerprints (sender+texto+ts) vistos NESTE job — reposts idênticos contam como duplicate. */
+  private fingerprints = new Set<string>();
 
   constructor(private readonly deps: HistorySearchDeps) {}
 
@@ -126,8 +134,27 @@ export class HistorySearcher {
     const pending = this.pending;
     if (!pending) return; // sem job/pedido em voo: syncs automáticos continuam ignorados
     if (event.syncType !== HISTORY_SYNC_ON_DEMAND) return;
+    this.deps.debug?.(
+      `[worker] histórico: messaging-history.set ON_DEMAND sessionId=${event.peerDataRequestSessionId ?? 'n/a'} ` +
+        `mensagens=${event.messages.length}`,
+    );
+    // Evento vazio = página vazia (pode ser de outro pedido; aceito). Com mensagens, só vale
+    // o que é do grupo do pedido em voo e não mais novo que a âncora: resposta atrasada de
+    // outro grupo (ex.: o anterior deu timeout) é ignorada e seguimos esperando a nossa.
+    const mine =
+      event.messages.length === 0
+        ? []
+        : event.messages.filter((m) => {
+            if (m.key?.remoteJid !== pending.jid) return false;
+            const ms = tsMs(m);
+            return ms === null || ms <= pending.anchorMs;
+          });
+    if (event.messages.length > 0 && mine.length === 0) {
+      this.deps.debug?.('[worker] histórico: evento ON_DEMAND de outro pedido/chat — ignorado.');
+      return;
+    }
     this.pending = null;
-    pending.resolve(event.messages.filter((m) => m.key?.remoteJid === pending.jid));
+    pending.resolve(mine);
   }
 
   async start(params: HistorySearchParams = {}): Promise<void> {
@@ -137,6 +164,7 @@ export class HistorySearcher {
     }
     this.running = true;
     this.abortReason = null;
+    this.fingerprints = new Set();
     const maxPages = params.maxPages ?? HISTORY_SEARCH_DEFAULT_MAX_PAGES;
     const sinceDays = params.sinceDays ?? HISTORY_SEARCH_DEFAULT_SINCE_DAYS;
     const generation = this.deps.generation();
@@ -192,6 +220,14 @@ export class HistorySearcher {
       console.log(`[worker] histórico: "${group.name}" sem âncora (nenhuma mensagem vista) — pulando.`);
       return 0;
     }
+    const ageH = Math.round((this.deps.now() - anchor.timestampMs) / 3_600_000);
+    console.log(
+      `[worker] histórico "${group.name}": âncora da ${anchor.source === 'db' ? 'ÚLTIMA DETECÇÃO (banco)' : 'memória'}, ` +
+        `${ageH}h de idade (${fmt(anchor.timestampMs)}).` +
+        (anchor.source === 'db'
+          ? ' Mensagens mais novas que a âncora NÃO serão buscadas (ainda não houve mensagem ao vivo neste boot).'
+          : ''),
+    );
     const cutoffMs = this.deps.now() - sinceDays * 24 * 60 * 60 * 1000;
     let reason: StopReason = 'max_pages';
 
@@ -200,11 +236,13 @@ export class HistorySearcher {
         reason = 'aborted';
         break;
       }
+      const anchorMs = anchor.timestampMs;
       const response = new Promise<WAMessage[] | 'aborted'>((resolve) => {
-        this.pending = { jid: group.jid, resolve };
+        this.pending = { jid: group.jid, anchorMs, resolve };
       });
       try {
-        await this.deps.requestPage(HISTORY_PAGE_SIZE, { ...anchor, jid: group.jid });
+        const requestId = await this.deps.requestPage(HISTORY_PAGE_SIZE, { ...anchor, jid: group.jid });
+        this.deps.debug?.(`[worker] histórico: pedido enviado em "${group.name}" requestId=${requestId ?? 'n/a'}.`);
       } catch (err) {
         console.error(`[worker] histórico: pedido falhou em "${group.name}":`, err);
         reason = 'error';
@@ -298,6 +336,12 @@ export class HistorySearcher {
     if (!message.message) return 'no_text';
     const extracted = extractMessage(message);
     if (extracted.kind === 'no_text') return 'no_text';
+
+    const fingerprint = createMessageFingerprint(extracted.sender ?? 'desconhecido', extracted.text, extracted.ts);
+    if (fingerprint) {
+      if (this.fingerprints.has(fingerprint)) return 'duplicate';
+      this.fingerprints.add(fingerprint);
+    }
 
     const verdict = evaluateKeywords(extracted.text, group.keywords);
     if (verdict.kind === 'no_match') return 'no_match';
