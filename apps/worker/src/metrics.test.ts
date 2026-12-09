@@ -4,6 +4,7 @@ import {
   detectionsCounter,
   monitoredMessagesCounter,
   registry,
+  upsertMessagesCounter,
   setWhatsappConnectionState,
   whatsappConnectedGauge,
 } from './metrics.js';
@@ -36,6 +37,15 @@ describe('métricas do worker', () => {
     expect(text).toContain('nossoradar_worker_monitored_messages_total');
     expect(text).toMatch(
       /nossoradar_worker_monitored_messages_total\{[^}]*group_jid="g1@g\.us"[^}]*outcome="no_text"[^}]*\} 1/,
+    );
+  });
+
+  it('expõe o contador de upsert por grupo e type', async () => {
+    upsertMessagesCounter.inc({ group_jid: 'g2@g.us', upsert_type: 'notify' });
+    const text = await registry.metrics();
+    expect(text).toContain('nossoradar_worker_upsert_messages_total');
+    expect(text).toMatch(
+      /nossoradar_worker_upsert_messages_total\{[^}]*group_jid="g2@g\.us"[^}]*upsert_type="notify"[^}]*\} 1/,
     );
   });
 });

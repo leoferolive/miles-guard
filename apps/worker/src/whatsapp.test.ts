@@ -539,6 +539,21 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
       expect(warn).toHaveBeenCalled();
     });
 
+    it('o texto real da mensagem nunca aparece no log de recebimento', async () => {
+      const worker = new WhatsAppWorker();
+      (worker as unknown as { monitored: Map<string, unknown> }).monitored = new Map([
+        [GROUP_JID, { jid: GROUP_JID, name: 'Grupo Teste', enabled: true, keywords: [] }],
+      ]);
+      const onMessages = (worker as unknown as { onMessages: (u: unknown) => Promise<void> }).onMessages.bind(worker);
+      await onMessages({ type: 'notify', messages: [groupMsg({ conversation: 'SEGREDO123 oferta' }, 's1')] });
+      const all = [...log.mock.calls, ...warn.mock.calls].map((c) => c.map(String).join(' '));
+      // O log de recebimento (INFO) nunca carrega o texto; a prévia de 40 chars
+      // do ramo no_match/dedup é outro log, só em LOG_LEVEL=debug (pré-existente).
+      const recv = all.filter((l) => l.includes('recebida em'));
+      expect(recv).toHaveLength(1);
+      expect(recv[0]).not.toContain('SEGREDO123');
+    });
+
     it('grupo não monitorado sem message: nenhuma métrica nem warn', async () => {
       const { handle } = newWorkerMonitoring(['monitor']);
       await handle({
