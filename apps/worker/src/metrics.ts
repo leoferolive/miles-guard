@@ -57,17 +57,34 @@ export const detectionsCounter = new Counter({
 /**
  * Mensagens recebidas de grupos MONITORADOS, por grupo e desfecho. Torna visível
  * a perda silenciosa: `no_text` (formato não mapeado / só-mídia), `no_match`
- * (texto sem keyword), `dedup` (reenvio colapsado) e `detected`. A razão
+ * (texto sem keyword), `dedup` (reenvio colapsado), `detected`, `no_content`
+ * (chegou sem `message` — stub/placeholder do Baileys) e `decrypt_failed` (idem,
+ * mas com `messageStubType` = CIPHERTEXT: falha de descriptografia, ex. sessão
+ * Signal desatualizada; a oferta se perde até o WhatsApp reenviar). A razão
  * detected/total por grupo mede a eficácia das keywords; `no_text` alto sinaliza
  * um formato de mensagem que o `getMessageText` ainda não extrai.
  *
  * Cardinalidade controlada: `group_jid` é uma lista fechada (poucos monitorados) e
- * `outcome` tem 5 valores fixos (out_of_category = curadoria por categoria cortou). O tipo da mensagem (Object.keys) vai só no log.
+ * `outcome` tem 7 valores fixos (out_of_category = curadoria por categoria cortou). O tipo da mensagem (Object.keys) vai só no log.
  */
 export const monitoredMessagesCounter = new Counter({
   name: 'nossoradar_worker_monitored_messages_total',
   help: 'Mensagens recebidas de grupos monitorados, por grupo e desfecho.',
   labelNames: ['group_jid', 'outcome'] as const,
+  registers: [registry],
+});
+
+/**
+ * Toda mensagem de grupo MONITORADO que chega em `messages.upsert`, ANTES de
+ * qualquer filtro (conteúdo, texto, keyword). Diferencia "o Baileys não entregou
+ * nada" de "entregou e o filtro descartou". `upsert_type` = `update.type`
+ * (`notify` = tempo real, `append` = histórico/sync); qualquer outro valor vira
+ * `other` para manter a cardinalidade fechada. Grupos não monitorados não geram label.
+ */
+export const upsertMessagesCounter = new Counter({
+  name: 'nossoradar_worker_upsert_messages_total',
+  help: 'Mensagens de grupos monitorados recebidas em messages.upsert, por grupo e type.',
+  labelNames: ['group_jid', 'upsert_type'] as const,
   registers: [registry],
 });
 

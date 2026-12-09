@@ -29,6 +29,7 @@ import { NOTIFY_CHANNELS } from '@nossoradar/shared';
 import {
   DisconnectReason,
   makeWASocket,
+  WAMessageStubType,
   useMultiFileAuthState,
   type BaileysEventMap,
   type WAMessage,
@@ -37,7 +38,12 @@ import {
 
 import { env } from './env.js';
 import { resolveWaVersion } from './wa-version.js';
-import { detectionsCounter, monitoredMessagesCounter, setWhatsappConnectionState } from './metrics.js';
+import {
+  detectionsCounter,
+  monitoredMessagesCounter,
+  setWhatsappConnectionState,
+  upsertMessagesCounter,
+} from './metrics.js';
 import { safeExtractOffer } from './offer.js';
 import { formatAlertTime, formatDetectionAlert, TelegramNotifier } from './telegram.js';
 
@@ -45,7 +51,17 @@ import { formatAlertTime, formatDetectionAlert, TelegramNotifier } from './teleg
 const PRICE_HISTORY_TIMEOUT_MS = 2_000;
 
 /** Desfecho de uma mensagem de grupo monitorado (para log + métrica). */
-type MessageOutcome = 'detected' | 'no_text' | 'dedup' | 'no_match' | 'out_of_category';
+type MessageOutcome =
+  | 'detected'
+  | 'no_text'
+  | 'dedup'
+  | 'no_match'
+  | 'out_of_category'
+  | 'no_content'
+  | 'decrypt_failed';
+
+/** Tipos de upsert conhecidos do Baileys; o resto vira `other` (cardinalidade fechada). */
+const UPSERT_TYPES = new Set(['notify', 'append']);
 
 /** Prévia curta e single-line do texto para logs (privacidade: nunca o corpo todo). */
 function preview(text: string, max = 40): string {
@@ -227,9 +243,7 @@ export class WhatsAppWorker {
 
   private async clearSession(): Promise<void> {
     const entries = await readdir(env.WA_SESSION_PATH);
-    await Promise.all(
-      entries.map((entry) => rm(join(env.WA_SESSION_PATH, entry), { recursive: true, force: true })),
-    );
+    await Promise.all(entries.map((entry) => rm(join(env.WA_SESSION_PATH, entry), { recursive: true, force: true })));
   }
 
   private async onConnectionUpdate(update: BaileysEventMap['connection.update']): Promise<void> {
@@ -260,8 +274,8 @@ export class WhatsAppWorker {
         setWhatsappConnectionState('disconnected');
         await notify(NOTIFY_CHANNELS.connectionState);
 
-        const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)
-          ?.output?.statusCode;
+        const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output
+          ?.statusCode;
         console.log(`[worker] conexão fechada (statusCode=${statusCode ?? 'n/a'}).`);
 
         if (this.stopped) return;
@@ -300,8 +314,10 @@ export class WhatsAppWorker {
   }
 
   private async onMessages(update: BaileysEventMap['messages.upsert']): Promise<void> {
+    const upsertType = UPSERT_TYPES.has(update.type) ? update.type : 'other';
     for (const message of update.messages) {
       try {
+        this.recordUpsert(message, update.type, upsertType);
         await this.handleMessage(message);
       } catch (err) {
         console.error('[worker] erro ao processar mensagem:', err);
@@ -311,10 +327,25 @@ export class WhatsAppWorker {
 
   private async handleMessage(message: WAMessage): Promise<void> {
     const jid = message.key?.remoteJid;
-    if (!jid || !jid.endsWith('@g.us') || !message.message) return;
+    if (!jid || !jid.endsWith('@g.us')) return;
 
     const monitored = this.monitored.get(jid);
     if (!monitored) return; // grupo não monitorado (maior volume — silencioso por design)
+
+    // Monitorado mas sem conteúdo (stub/falha de descriptografia): antes sumia sem rastro.
+    if (!message.message) {
+      const decryptFailed = message.messageStubType === WAMessageStubType.CIPHERTEXT;
+      this.recordOutcome(jid, decryptFailed ? 'decrypt_failed' : 'no_content');
+      const participant = message.key?.participant ?? 'n/a';
+      const params = message.messageStubParameters?.length
+        ? ` stubParams=[${message.messageStubParameters.join(', ')}]`
+        : '';
+      console.warn(
+        `[worker] mensagem sem conteúdo em "${monitored.name}" (${decryptFailed ? 'falha de descriptografia' : 'sem message'}) ` +
+          `msgId=${message.key?.id ?? 'n/a'} stubType=${message.messageStubType ?? 'n/a'}${params} participant=${participant}`,
+      );
+      return;
+    }
 
     // A partir daqui é grupo MONITORADO: TODO desfecho vira métrica + log (antes,
     // mensagens sem texto extraível ou sem match sumiam sem rastro — bug do IURI).
@@ -327,9 +358,7 @@ export class WhatsAppWorker {
       return;
     }
 
-    const participant = message.key?.participant
-      ? message.key.participant.split('@')[0]
-      : undefined;
+    const participant = message.key?.participant ? message.key.participant.split('@')[0] : undefined;
     const sender = message.pushName ?? participant ?? null;
 
     const tsRaw = message.messageTimestamp;
@@ -342,9 +371,7 @@ export class WhatsAppWorker {
     if (fingerprint) {
       if (this.dedup.has(fingerprint)) {
         this.recordOutcome(jid, 'dedup');
-        this.logDebug(
-          `[worker] dedup em "${monitored.name}" [${keys.join('+')}]: "${preview(text)}"`,
-        );
+        this.logDebug(`[worker] dedup em "${monitored.name}" [${keys.join('+')}]: "${preview(text)}"`);
         return;
       }
       this.dedup.set(fingerprint, Date.now());
@@ -394,7 +421,10 @@ export class WhatsAppWorker {
     const time = formatAlertTime(new Date(ts * 1000));
     const price =
       offer.price !== null
-        ? { current: offer.price, insight: await this.loadPriceInsight(offer.price, offer.productKey, detectionId) }
+        ? {
+            current: offer.price,
+            insight: await this.loadPriceInsight(offer.price, offer.productKey, detectionId),
+          }
         : undefined;
     const historyUrl =
       env.PUBLIC_URL && offer.productKey && offer.price !== null
@@ -442,6 +472,21 @@ export class WhatsAppWorker {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Recebimento bruto: conta e loga (só metadados, nunca o texto) toda mensagem de
+   * grupo monitorado que chegou do Baileys, antes de qualquer filtro.
+   */
+  private recordUpsert(message: WAMessage, rawType: string, upsertType: string): void {
+    const jid = message.key?.remoteJid;
+    const group = jid ? this.monitored.get(jid) : undefined;
+    if (!jid || !group) return;
+    upsertMessagesCounter.inc({ group_jid: jid, upsert_type: upsertType });
+    const keys = message.message ? Object.keys(message.message) : [];
+    console.log(
+      `[worker] recebida em "${group.name}" type=${rawType} id=${message.key?.id ?? 'n/a'} keys=[${keys.join(', ')}]`,
+    );
   }
 
   /** Contabiliza o desfecho de uma mensagem de grupo monitorado (Prometheus). */

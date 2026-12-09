@@ -36,6 +36,7 @@ vi.mock('@nossoradar/db', () => ({
 vi.mock('./metrics.js', () => ({
   detectionsCounter: { inc: vi.fn() },
   monitoredMessagesCounter: { inc: vi.fn() },
+  upsertMessagesCounter: { inc: vi.fn() },
   setWhatsappConnectionState: vi.fn(),
 }));
 
@@ -92,6 +93,7 @@ vi.mock('./wa-version.js', () => ({
 
 vi.mock('@whiskeysockets/baileys', () => ({
   DisconnectReason: { loggedOut: 401 },
+  WAMessageStubType: { CIPHERTEXT: 2 },
   makeWASocket: (config: Record<string, unknown>) => makeWASocket(config),
   useMultiFileAuthState: vi.fn(async () => ({ state: {}, saveCreds: vi.fn() })),
 }));
@@ -158,7 +160,10 @@ describe('WhatsAppWorker.connect() — serialização (ADR-0004)', () => {
   });
 
   it('omite `version` quando nenhuma fonte resolveu (default da lib)', async () => {
-    resolveWaVersion.mockImplementationOnce(async () => ({ version: undefined, source: 'bundled' }));
+    resolveWaVersion.mockImplementationOnce(async () => ({
+      version: undefined,
+      source: 'bundled',
+    }));
     const worker = new WhatsAppWorker();
     await worker.connect();
 
@@ -198,7 +203,15 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
     const worker = new WhatsAppWorker();
     const rules = keywords.map((k) => (typeof k === 'string' ? { term: k, categories: [] } : k));
     (worker as unknown as { monitored: Map<string, unknown> }).monitored = new Map([
-      [GROUP_JID, { jid: GROUP_JID, name: 'Grupo Teste', enabled: true, keywords: rules }],
+      [
+        GROUP_JID,
+        {
+          jid: GROUP_JID,
+          name: 'Grupo Teste',
+          enabled: true,
+          keywords: rules,
+        },
+      ],
     ]);
     return {
       handle: (msg: unknown) =>
@@ -208,7 +221,12 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
 
   function groupMsg(content: unknown, id = 'm1', ts = 1000): unknown {
     return {
-      key: { remoteJid: GROUP_JID, participant: '5511999999999@s.whatsapp.net', id, fromMe: false },
+      key: {
+        remoteJid: GROUP_JID,
+        participant: '5511999999999@s.whatsapp.net',
+        id,
+        fromMe: false,
+      },
       message: content,
       pushName: 'Fulano',
       messageTimestamp: ts,
@@ -223,7 +241,11 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
   it('mensagem efêmera com keyword vira detecção (o caso do IURI)', async () => {
     const { handle } = newWorkerMonitoring(['monitor']);
     await handle(
-      groupMsg({ ephemeralMessage: { message: { conversation: 'Oferta: Monitor Gamer 27' } } }),
+      groupMsg({
+        ephemeralMessage: {
+          message: { conversation: 'Oferta: Monitor Gamer 27' },
+        },
+      }),
     );
 
     expect(dbMock.insertDetection).toHaveBeenCalledTimes(1);
@@ -245,7 +267,9 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
     await handle(groupMsg({ conversation: 'Monitor barato' }, 'm-ts', 1_762_801_910));
 
     expect(dbMock.insertDetection).toHaveBeenCalledWith(
-      expect.objectContaining({ messageTimestamp: new Date(1_762_801_910 * 1000) }),
+      expect.objectContaining({
+        messageTimestamp: new Date(1_762_801_910 * 1000),
+      }),
     );
   });
 
@@ -255,9 +279,7 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
     delete msg.messageTimestamp;
     await handle(msg);
 
-    expect(dbMock.insertDetection).toHaveBeenCalledWith(
-      expect.objectContaining({ messageTimestamp: null }),
-    );
+    expect(dbMock.insertDetection).toHaveBeenCalledWith(expect.objectContaining({ messageTimestamp: null }));
   });
 
   it('extrai preço/produto e anexa a mediana ao alerta', async () => {
@@ -265,7 +287,12 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
     vi.mocked(formatDetectionAlert).mockClear();
     const { handle } = newWorkerMonitoring(['x3d']);
     await handle(
-      groupMsg({ conversation: 'Processador AMD Ryzen 7 5800X3D AM4\n\n💵 R$ 1701\n✅ https://meli.la/x' }, 'm-price'),
+      groupMsg(
+        {
+          conversation: 'Processador AMD Ryzen 7 5800X3D AM4\n\n💵 R$ 1701\n✅ https://meli.la/x',
+        },
+        'm-price',
+      ),
     );
 
     expect(dbMock.insertDetection).toHaveBeenCalledWith(
@@ -280,7 +307,10 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
     expect(dbMock.getPreviousPrices).toHaveBeenCalledWith('c:5800x3d', 'id');
     expect(formatDetectionAlert).toHaveBeenCalledWith(
       expect.objectContaining({
-        price: { current: 1701, insight: expect.objectContaining({ median: 1750, sampleSize: 3 }) },
+        price: {
+          current: 1701,
+          insight: expect.objectContaining({ median: 1750, sampleSize: 3 }),
+        },
         historyUrl: 'https://radar.test/precos/c%3A5800x3d',
       }),
     );
@@ -291,9 +321,7 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
     vi.mocked(formatDetectionAlert).mockClear();
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const { handle } = newWorkerMonitoring(['x3d']);
-    await handle(
-      groupMsg({ conversation: 'Processador AMD Ryzen 7 5800X3D AM4\n\n💵 R$ 1701' }, 'm-price-err'),
-    );
+    await handle(groupMsg({ conversation: 'Processador AMD Ryzen 7 5800X3D AM4\n\n💵 R$ 1701' }, 'm-price-err'));
 
     expect(formatDetectionAlert).toHaveBeenCalledWith(
       expect.objectContaining({ price: { current: 1701, insight: null } }),
@@ -319,7 +347,10 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
   });
 
   describe('categorias da Palavra-chave', () => {
-    const x3dSoProcessador = { term: 'x3d', categories: ['Processador', 'Kit'] };
+    const x3dSoProcessador = {
+      term: 'x3d',
+      categories: ['Processador', 'Kit'],
+    };
 
     it('casa na categoria permitida e grava a categoria', async () => {
       vi.mocked(formatDetectionAlert).mockClear();
@@ -327,11 +358,12 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
       await handle(groupMsg({ conversation: 'Processador AMD Ryzen 7 5800X3D AM4\n\n💵 R$ 1701' }, 'cat-1'));
 
       expect(dbMock.insertDetection).toHaveBeenCalledWith(
-        expect.objectContaining({ category: 'Processador', matchedKeywords: ['x3d'] }),
+        expect.objectContaining({
+          category: 'Processador',
+          matchedKeywords: ['x3d'],
+        }),
       );
-      expect(formatDetectionAlert).toHaveBeenCalledWith(
-        expect.objectContaining({ category: 'Processador' }),
-      );
+      expect(formatDetectionAlert).toHaveBeenCalledWith(expect.objectContaining({ category: 'Processador' }));
     });
 
     it('corta anúncio de OUTRA categoria que só cita o termo (gabinete "para 5800x3d")', async () => {
@@ -339,7 +371,9 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
       const { handle } = newWorkerMonitoring([x3dSoProcessador]);
       await handle(
         groupMsg(
-          { conversation: 'Gabinete Gamer Mancer Cv450, Mini-Tower\n\nIdeal para 5800x3d\n\n💵 R$ 319' },
+          {
+            conversation: 'Gabinete Gamer Mancer Cv450, Mini-Tower\n\nIdeal para 5800x3d\n\n💵 R$ 319',
+          },
           'cat-2',
         ),
       );
@@ -356,18 +390,29 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
       await handle(groupMsg({ conversation: 'Promoção relâmpago da linha x3d, corre!' }, 'cat-3'));
 
       expect(dbMock.insertDetection).toHaveBeenCalledWith(
-        expect.objectContaining({ category: 'Outros', matchedKeywords: ['x3d'] }),
+        expect.objectContaining({
+          category: 'Outros',
+          matchedKeywords: ['x3d'],
+        }),
       );
     });
 
     it('só as palavras-chave da categoria entram na detecção', async () => {
       const { handle } = newWorkerMonitoring([x3dSoProcessador, 'gabinete']);
       await handle(
-        groupMsg({ conversation: 'Gabinete Gamer Mancer Cv450\n\nIdeal para 5800x3d\n\n💵 R$ 319' }, 'cat-4'),
+        groupMsg(
+          {
+            conversation: 'Gabinete Gamer Mancer Cv450\n\nIdeal para 5800x3d\n\n💵 R$ 319',
+          },
+          'cat-4',
+        ),
       );
 
       expect(dbMock.insertDetection).toHaveBeenCalledWith(
-        expect.objectContaining({ category: 'Gabinete', matchedKeywords: ['gabinete'] }),
+        expect.objectContaining({
+          category: 'Gabinete',
+          matchedKeywords: ['gabinete'],
+        }),
       );
     });
   });
@@ -376,7 +421,9 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
     const { handle } = newWorkerMonitoring(['latam']);
     await handle(
       groupMsg({
-        templateMessage: { hydratedTemplate: { hydratedContentText: 'Promo LATAM 100% bônus' } },
+        templateMessage: {
+          hydratedTemplate: { hydratedContentText: 'Promo LATAM 100% bônus' },
+        },
       }),
     );
     expect(dbMock.insertDetection).toHaveBeenCalledTimes(1);
@@ -405,9 +452,7 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
         outcome: 'no_match',
       });
       // LOG_LEVEL=debug (mock) → logDebug do ramo no_match dispara.
-      expect(debugSpy.mock.calls.some(([m]) => typeof m === 'string' && m.includes('sem match'))).toBe(
-        true,
-      );
+      expect(debugSpy.mock.calls.some(([m]) => typeof m === 'string' && m.includes('sem match'))).toBe(true);
     } finally {
       debugSpy.mockRestore();
     }
@@ -434,5 +479,127 @@ describe('WhatsAppWorker.handleMessage() — desfechos (Bug B: extração de tex
     });
     expect(dbMock.insertDetection).not.toHaveBeenCalled();
     expect(metricsMock.monitoredMessagesCounter.inc).not.toHaveBeenCalled();
+  });
+
+  describe('mensagens sem conteúdo / recebimento bruto (diagnóstico de msgs perdidas)', () => {
+    let warn: ReturnType<typeof vi.spyOn>;
+    let log: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      vi.mocked(metricsMock.upsertMessagesCounter.inc).mockClear();
+      warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    });
+    afterEach(() => {
+      warn.mockRestore();
+      log.mockRestore();
+    });
+
+    function emptyMsg(extra: Record<string, unknown> = {}): unknown {
+      return {
+        key: {
+          remoteJid: GROUP_JID,
+          participant: '5511999999999@s.whatsapp.net',
+          id: 'e1',
+          fromMe: false,
+        },
+        messageTimestamp: 1000,
+        ...extra,
+      };
+    }
+
+    it('monitorado sem message conta no_content e loga warn com metadados', async () => {
+      const { handle } = newWorkerMonitoring(['monitor']);
+      await handle(emptyMsg({ messageStubType: 99, messageStubParameters: ['x'] }));
+
+      expect(dbMock.insertDetection).not.toHaveBeenCalled();
+      expect(metricsMock.monitoredMessagesCounter.inc).toHaveBeenCalledWith({
+        group_jid: GROUP_JID,
+        outcome: 'no_content',
+      });
+      const line = warn.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(line).toContain('Grupo Teste');
+      expect(line).toContain('e1');
+      expect(line).toContain('stubType=99');
+      expect(line).toContain('5511999999999');
+    });
+
+    it('stub CIPHERTEXT conta decrypt_failed', async () => {
+      const { handle } = newWorkerMonitoring(['monitor']);
+      await handle(
+        emptyMsg({
+          messageStubType: 2,
+          messageStubParameters: ['Invalid PreKey ID'],
+        }),
+      );
+      expect(metricsMock.monitoredMessagesCounter.inc).toHaveBeenCalledWith({
+        group_jid: GROUP_JID,
+        outcome: 'decrypt_failed',
+      });
+      expect(warn).toHaveBeenCalled();
+    });
+
+    it('grupo não monitorado sem message: nenhuma métrica nem warn', async () => {
+      const { handle } = newWorkerMonitoring(['monitor']);
+      await handle({
+        key: { remoteJid: '999@g.us', id: 'x' },
+        messageStubType: 2,
+      });
+      expect(metricsMock.monitoredMessagesCounter.inc).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('onMessages incrementa o contador de upsert por type só para monitorados e loga recebimento', async () => {
+      const worker = new WhatsAppWorker();
+      (worker as unknown as { monitored: Map<string, unknown> }).monitored = new Map([
+        [
+          GROUP_JID,
+          {
+            jid: GROUP_JID,
+            name: 'Grupo Teste',
+            enabled: true,
+            keywords: [],
+          },
+        ],
+      ]);
+      const onMessages = (worker as unknown as { onMessages: (u: unknown) => Promise<void> }).onMessages.bind(worker);
+
+      await onMessages({
+        type: 'append',
+        messages: [
+          groupMsg({ conversation: 'oi' }, 'a1'),
+          {
+            key: { remoteJid: '999@g.us', id: 'z' },
+            message: { conversation: 'oi' },
+          },
+        ],
+      });
+      await onMessages({
+        type: 'estranho',
+        messages: [groupMsg({ conversation: 'oi' }, 'a2')],
+      });
+
+      const inc = vi.mocked(metricsMock.upsertMessagesCounter.inc);
+      expect(inc).toHaveBeenCalledTimes(2);
+      expect(inc).toHaveBeenNthCalledWith(1, {
+        group_jid: GROUP_JID,
+        upsert_type: 'append',
+      });
+      expect(inc).toHaveBeenNthCalledWith(2, {
+        group_jid: GROUP_JID,
+        upsert_type: 'other',
+      });
+      const logs = log.mock.calls.map((c) => String(c[0]));
+      expect(
+        logs.some(
+          (l) =>
+            l.includes('recebida em "Grupo Teste"') &&
+            l.includes('type=append') &&
+            l.includes('id=a1') &&
+            l.includes('conversation'),
+        ),
+      ).toBe(true);
+      expect(logs.some((l) => l.includes('SEGREDO123'))).toBe(false);
+    });
   });
 });
