@@ -352,6 +352,72 @@ describe('HistorySearcher', () => {
     });
   });
 
+  describe('histogramas e debug de mídia (borda)', () => {
+    const raw = (id: string, extra: Record<string, unknown>): WAMessage =>
+      ({
+        key: { remoteJid: JID, id, fromMe: false },
+        messageTimestamp: Math.floor((NOW - DAY) / 1000),
+        ...extra,
+      }) as unknown as WAMessage;
+    const resumoDe = (log: ReturnType<typeof vi.spyOn>): string =>
+      log.mock.calls.map((c) => String(c[0])).find((l) => l.includes('sem texto por tipo')) ?? '';
+
+    it('histogramas vazios mostram "-"', async () => {
+      const h3 = setup();
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      h3.pages.push([msg('P1', NOW - DAY, 'oi')], []);
+      await h3.searcher.start();
+      const resumo = resumoDe(log);
+      log.mockRestore();
+      expect(resumo).toContain('sem texto por tipo: -; stubs por tipo: -.');
+    });
+
+    it('top-10 determinístico: desempate por chave e "…" quando há mais de 10', async () => {
+      const h3 = setup();
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      const stubs = [90, 80, 70, 60, 50, 40, 30, 20, 10, 11, 12].map((t, i) =>
+        raw(`s${i}`, { messageStubType: t }),
+      );
+      h3.pages.push([...stubs, raw('s-extra', { messageStubType: 90 })], []);
+      await h3.searcher.start();
+      const resumo = resumoDe(log);
+      log.mockRestore();
+      // 90 tem 2; os demais 1, em ordem lexicográfica (10,11,12,20,...); corta em 10 itens
+      expect(resumo).toContain('stubs por tipo: 90=2, 10=1, 11=1, 12=1, 20=1, 30=1, 40=1, 50=1, 60=1, 70=1 …');
+    });
+
+    it('contador de debug de mídia reseta entre buscas', async () => {
+      const h3 = setup();
+      const debug = vi.fn();
+      h3.deps.debug = debug;
+      const imgs = () =>
+        Array.from({ length: 6 }, (_, i) => raw(`i${i}`, { message: { imageMessage: { mimetype: 'x' } } }));
+      h3.pages.push(imgs(), []);
+      await h3.searcher.start();
+      h3.pages.push(imgs(), []);
+      await h3.searcher.start();
+      const midia = debug.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('mídia sem texto'));
+      expect(midia).toHaveLength(10);
+    });
+
+    it('envelope (ephemeralMessage.imageMessage sem legenda): no_text, histograma pela chave externa, sem debug de mídia', async () => {
+      const h3 = setup();
+      const debug = vi.fn();
+      h3.deps.debug = debug;
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      h3.pages.push(
+        [raw('e1', { message: { ephemeralMessage: { message: { imageMessage: { mimetype: 'x' } } } } })],
+        [],
+      );
+      await h3.searcher.start();
+      const resumo = resumoDe(log);
+      log.mockRestore();
+      expect(h3.outcomes).toEqual(['no_text']);
+      expect(resumo).toContain('ephemeralMessage=1');
+      expect(debug.mock.calls.map((c) => String(c[0])).some((l) => l.includes('mídia sem texto'))).toBe(false);
+    });
+  });
+
   it('job único: segundo pedido enquanto roda é ignorado', async () => {
     h.pages.push([msg('P1', NOW - DAY, 'oi')], []);
     const first = h.searcher.start();
