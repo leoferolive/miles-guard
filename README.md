@@ -63,7 +63,8 @@ pnpm dev                                      # worker + api + web (Vite em http
 
 Em dev, o login aceita o `AUTH_EMAIL` configurado com a senha `dev` **se `AUTH_PASSWORD_HASH` não estiver definida**
 (remova ou comente a linha no `.env`; definida **vazia**, o default não se aplica e o login dá 401). Ou gere um hash:
-`node -e "console.log(require('bcryptjs').hashSync(process.argv[1],10))" 'SUASENHA'`.
+`node -e "console.log(require('bcryptjs').hashSync(process.argv[1],10))" 'SUASENHA'` — no `.env`, coloque o hash entre
+**aspas simples** (`AUTH_PASSWORD_HASH='$2a$10$...'`): sem elas, o `source .env` expande os `$` e corrompe o hash.
 Abra **Conexão** no Painel e escaneie o QR em *WhatsApp → Dispositivos conectados → Conectar dispositivo*.
 
 > ⚠️ Não rode um worker local pareado com a **mesma conta** de produção: duas conexões Baileys na mesma conta
