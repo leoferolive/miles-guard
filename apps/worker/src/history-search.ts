@@ -3,7 +3,7 @@ import type { DetectionInput } from '@nossoradar/db';
 import { HISTORY_SEARCH_DEFAULT_MAX_PAGES, HISTORY_SEARCH_DEFAULT_SINCE_DAYS } from '@nossoradar/shared';
 import type { WAMessage } from '@whiskeysockets/baileys';
 
-import { evaluateKeywords, extractMessage } from './message-filter.js';
+import { classifyEmptyMessage, evaluateKeywords, extractMessage } from './message-filter.js';
 
 /** `proto.HistorySync.HistorySyncType.ON_DEMAND` do Baileys (fixado em teste contra a lib). */
 export const HISTORY_SYNC_ON_DEMAND = 6;
@@ -22,6 +22,9 @@ export type HistoryOutcome =
   | 'no_match'
   | 'out_of_category'
   | 'no_text'
+  | 'stub'
+  | 'decrypt_failed'
+  | 'no_content'
   | 'too_old';
 
 /** Mensagem a partir da qual se pede a página anterior. */
@@ -79,6 +82,16 @@ interface GroupSummary {
   messages: number;
   detected: number;
   duplicate: number;
+  stub: number;
+  decryptFailed: number;
+  noContent: number;
+  noText: number;
+  /** Combinação de chaves do conteúdo (sem texto) → contagem. Só metadados. */
+  noTextTypes: Map<string, number>;
+  /** `messageStubType` → contagem. */
+  stubTypes: Map<string, number>;
+  /** Quantos logs de debug de mídia sem legenda já saíram (teto por grupo/busca). */
+  mediaDebugged: number;
   oldestMs: number | null;
   newestMs: number | null;
 }
@@ -99,6 +112,21 @@ function preview(text: string, max = 40): string {
 function tsMs(message: WAMessage): number | null {
   const raw = message.messageTimestamp;
   return raw ? Number(raw.toString()) * 1000 : null;
+}
+
+const MEDIA_DEBUG_LIMIT = 5;
+const HISTOGRAM_TOP = 10;
+
+function bump(map: Map<string, number>, key: string): void {
+  map.set(key, (map.get(key) ?? 0) + 1);
+}
+
+/** `a=3, b=1 …` com as N maiores contagens; `-` se vazio. */
+function topHistogram(map: Map<string, number>, n = HISTOGRAM_TOP): string {
+  if (map.size === 0) return '-';
+  const sorted = [...map.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const top = sorted.slice(0, n).map(([k, v]) => `${k}=${v}`).join(', ');
+  return sorted.length > n ? `${top} …` : top;
 }
 
 const fmt = (ms: number | null): string => (ms === null ? 'n/a' : new Date(ms).toISOString());
@@ -212,6 +240,13 @@ export class HistorySearcher {
       messages: 0,
       detected: 0,
       duplicate: 0,
+      stub: 0,
+      decryptFailed: 0,
+      noContent: 0,
+      noText: 0,
+      noTextTypes: new Map(),
+      stubTypes: new Map(),
+      mediaDebugged: 0,
       oldestMs: null,
       newestMs: null,
     };
@@ -310,7 +345,10 @@ export class HistorySearcher {
     console.log(
       `[worker] histórico "${group.name}" (${reason}): ${summary.pages} página(s), ${summary.messages} mensagem(ns), ` +
         `${summary.detected} detectada(s), ${summary.duplicate} duplicada(s), ` +
-        `faixa ${fmt(summary.oldestMs)} → ${fmt(summary.newestMs)}.`,
+        `${summary.stub} stub, ${summary.decryptFailed} decrypt_failed, ${summary.noContent} no_content, ` +
+        `${summary.noText} sem texto, ` +
+        `faixa ${fmt(summary.oldestMs)} → ${fmt(summary.newestMs)}. ` +
+        `sem texto por tipo: ${topHistogram(summary.noTextTypes)}; stubs por tipo: ${topHistogram(summary.stubTypes)}.`,
     );
     return summary.detected;
   }
@@ -336,10 +374,14 @@ export class HistorySearcher {
         }
       }
       try {
-        const outcome = await this.processMessage(group, message, ms, cutoffMs);
+        const outcome = await this.processMessage(group, message, ms, cutoffMs, summary);
         if (outcome === 'too_old') reachedCutoff = true;
         if (outcome === 'detected') summary.detected++;
         if (outcome === 'duplicate') summary.duplicate++;
+        if (outcome === 'stub') summary.stub++;
+        if (outcome === 'decrypt_failed') summary.decryptFailed++;
+        if (outcome === 'no_content') summary.noContent++;
+        if (outcome === 'no_text') summary.noText++;
         this.deps.recordOutcome(group.jid, outcome);
       } catch (err) {
         console.error(`[worker] histórico: erro ao processar mensagem em "${group.name}":`, err);
@@ -348,16 +390,42 @@ export class HistorySearcher {
     return { oldest, reachedCutoff };
   }
 
+  /** Mídia sem legenda extraída: loga só as chaves do submódulo (diagnóstico de legenda em outro campo). */
+  private debugMedia(group: HistoryGroup, message: WAMessage, summary: GroupSummary): void {
+    if (!this.deps.debug || summary.mediaDebugged >= MEDIA_DEBUG_LIMIT) return;
+    const content = message.message as Record<string, unknown> | null | undefined;
+    for (const key of ['imageMessage', 'videoMessage', 'documentMessage']) {
+      const sub = content?.[key];
+      if (sub && typeof sub === 'object') {
+        summary.mediaDebugged++;
+        this.deps.debug(
+          `[worker] histórico "${group.name}": mídia sem texto msgId=${message.key?.id ?? 'n/a'} ${key} campos=[${Object.keys(sub).join(', ')}]`,
+        );
+        return;
+      }
+    }
+  }
+
   private async processMessage(
     group: HistoryGroup,
     message: WAMessage,
     ms: number | null,
     cutoffMs: number,
+    summary: GroupSummary,
   ): Promise<HistoryOutcome> {
     if (ms !== null && ms < cutoffMs) return 'too_old';
-    if (!message.message) return 'no_text';
+    if (!message.message) {
+      // Mesma classificação do fluxo ao vivo. Só o tipo do stub entra no histograma (nunca stubParams).
+      const outcome = classifyEmptyMessage(message);
+      if (outcome === 'stub') bump(summary.stubTypes, String(message.messageStubType));
+      return outcome;
+    }
     const extracted = extractMessage(message);
-    if (extracted.kind === 'no_text') return 'no_text';
+    if (extracted.kind === 'no_text') {
+      bump(summary.noTextTypes, [...extracted.keys].sort().join('+') || '(vazio)');
+      this.debugMedia(group, message, summary);
+      return 'no_text';
+    }
 
     const fingerprint = createMessageFingerprint(extracted.sender ?? 'desconhecido', extracted.text, extracted.ts);
     if (fingerprint) {

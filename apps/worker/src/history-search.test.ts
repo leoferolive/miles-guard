@@ -1,7 +1,7 @@
 import { OFFER_EXTRACTION_VERSION } from '@nossoradar/core';
 import type { DetectionInput } from '@nossoradar/db';
 import { historySearchRequestSchema, parseHistorySearchPayload } from '@nossoradar/shared';
-import { proto, type WAMessage } from '@whiskeysockets/baileys';
+import { proto, WAMessageStubType, type WAMessage } from '@whiskeysockets/baileys';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -285,8 +285,71 @@ describe('HistorySearcher', () => {
       [],
     );
     await h2.searcher.start();
-    expect(h2.outcomes).toEqual(['no_text', 'no_match', 'out_of_category']);
+    expect(h2.outcomes).toEqual(['no_content', 'no_match', 'out_of_category']);
     expect(h2.inserted).toHaveLength(0);
+  });
+
+  describe('mensagens sem texto (diagnóstico)', () => {
+    const raw = (id: string, extra: Record<string, unknown>): WAMessage =>
+      ({
+        key: { remoteJid: JID, id, fromMe: false },
+        messageTimestamp: Math.floor((NOW - DAY) / 1000),
+        ...extra,
+      }) as unknown as WAMessage;
+
+    it('classifica stub, decrypt_failed e no_content (sem message)', async () => {
+      const h3 = setup();
+      h3.pages.push(
+        [
+          raw('s1', { messageStubType: 27, messageStubParameters: ['5511999990000@s.whatsapp.net'] }),
+          raw('d1', { messageStubType: WAMessageStubType.CIPHERTEXT }),
+          raw('n1', {}),
+        ],
+        [],
+      );
+      await h3.searcher.start();
+      expect(h3.outcomes).toEqual(['stub', 'decrypt_failed', 'no_content']);
+    });
+
+    it('protocolMessage vira no_text e aparece nos histogramas do resumo, sem texto/stubParams', async () => {
+      const h3 = setup();
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      h3.pages.push(
+        [
+          raw('p1', { message: { protocolMessage: { type: 0 } } }),
+          raw('p2', { message: { protocolMessage: { type: 0 } } }),
+          raw('s1', { messageStubType: 27, messageStubParameters: ['5511999990000@s.whatsapp.net'] }),
+        ],
+        [],
+      );
+      await h3.searcher.start();
+      expect(h3.outcomes).toEqual(['no_text', 'no_text', 'stub']);
+      const resumo = log.mock.calls.map((c) => String(c[0])).find((l) => l.includes('sem texto por tipo'));
+      log.mockRestore();
+      expect(resumo).toContain('protocolMessage=2');
+      expect(resumo).toContain('stubs por tipo: 27=1');
+      expect(resumo).toContain('1 stub');
+      expect(resumo).toContain('2 sem texto');
+      expect(resumo).not.toContain('5511999990000');
+    });
+
+    it('imagem sem legenda: no_text e debug limitado a 5 por busca/grupo', async () => {
+      const h3 = setup();
+      const debug = vi.fn();
+      h3.deps.debug = debug;
+      h3.pages.push(
+        Array.from({ length: 7 }, (_, i) =>
+          raw(`img${i}`, { message: { imageMessage: { mimetype: 'image/jpeg', url: 'u' } } }),
+        ),
+        [],
+      );
+      await h3.searcher.start();
+      expect(h3.outcomes).toEqual(Array(7).fill('no_text'));
+      const midia = debug.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('imageMessage'));
+      expect(midia).toHaveLength(5);
+      expect(midia[0]).toContain('img0');
+      expect(midia[0]).toContain('mimetype');
+    });
   });
 
   it('job único: segundo pedido enquanto roda é ignorado', async () => {

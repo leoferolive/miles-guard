@@ -5,7 +5,7 @@ import {
   type KeywordRule,
   type WAMessageContent,
 } from '@nossoradar/core';
-import type { WAMessage } from '@whiskeysockets/baileys';
+import { WAMessageStubType, type WAMessage } from '@whiskeysockets/baileys';
 
 import { safeExtractOffer } from './offer.js';
 
@@ -27,6 +27,15 @@ export type ExtractedMessage =
       /** Horário de postagem (null se o WhatsApp não informou). */
       messageTimestamp: Date | null;
     };
+
+/** Desfecho de uma mensagem SEM `message`: falha de descriptografia, notificação de grupo ou vazio inesperado. */
+export type EmptyMessageOutcome = 'decrypt_failed' | 'stub' | 'no_content';
+
+/** Classifica uma mensagem sem conteúdo (`message.message` ausente) pelo `messageStubType`. */
+export function classifyEmptyMessage(message: WAMessage): EmptyMessageOutcome {
+  const stubType = message.messageStubType;
+  return stubType === WAMessageStubType.CIPHERTEXT ? 'decrypt_failed' : stubType ? 'stub' : 'no_content';
+}
 
 /** Texto + remetente + horário de uma mensagem que TEM conteúdo (`message.message`). */
 export function extractMessage(message: WAMessage): ExtractedMessage {

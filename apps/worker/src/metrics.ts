@@ -93,7 +93,8 @@ export const upsertMessagesCounter = new Counter({
 /**
  * Mensagens avaliadas pela busca no histórico (NOTIFY history_search_requested), por grupo e
  * desfecho. Cardinalidade fechada: `outcome` ∈ detected, duplicate, no_match, out_of_category,
- * no_text, too_old.
+ * no_text (tem conteúdo, mas sem texto extraível), stub (notificação de grupo), decrypt_failed
+ * (CIPHERTEXT), no_content (sem `message` e sem stub), too_old.
  */
 export const historyMessagesCounter = new Counter({
   name: 'nossoradar_worker_history_messages_total',
