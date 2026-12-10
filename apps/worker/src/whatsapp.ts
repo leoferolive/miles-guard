@@ -27,7 +27,6 @@ import { NOTIFY_CHANNELS, type HistorySearchRequest } from '@nossoradar/shared';
 import {
   DisconnectReason,
   makeWASocket,
-  WAMessageStubType,
   useMultiFileAuthState,
   type BaileysEventMap,
   type WAMessage,
