@@ -327,7 +327,7 @@ describe('HistorySearcher', () => {
       const resumo = log.mock.calls.map((c) => String(c[0])).find((l) => l.includes('sem texto por tipo'));
       log.mockRestore();
       expect(resumo).toContain('protocolMessage=2');
-      expect(resumo).toContain('stubs por tipo: 27=1');
+      expect(resumo).toContain('stubs por tipo: GROUP_PARTICIPANT_ADD=1');
       expect(resumo).toContain('1 stub');
       expect(resumo).toContain('2 sem texto');
       expect(resumo).not.toContain('5511999990000');
@@ -382,8 +382,13 @@ describe('HistorySearcher', () => {
       await h3.searcher.start();
       const resumo = resumoDe(log);
       log.mockRestore();
-      // 90 tem 2; os demais 1, em ordem lexicográfica (10,11,12,20,...); corta em 10 itens
-      expect(resumo).toContain('stubs por tipo: 90=2, 10=1, 11=1, 12=1, 20=1, 30=1, 40=1, 50=1, 60=1, 70=1 …');
+      // o 1º tem 2; os demais 1, em ordem lexicográfica do nome; corta em 10 itens
+      expect(resumo).toContain(
+        'stubs por tipo: BLUE_MSG_CONSUMER_TO_SELF_FB_UNVERIFIED=2, BIZ_VERIFIED_TRANSITION_TOP_TO_BOTTOM=1, ' +
+          'BLUE_MSG_BSP_FB_UNVERIFIED_TO_SELF_PREMISE_VERIFIED=1, CALL_MISSED_VOICE=1, GROUP_CREATE=1, ' +
+          'GROUP_PARTICIPANT_DEMOTE=1, GROUP_V4_ADD_INVITE_SENT=1, PAYMENT_TRANSACTION_STATUS_UPDATE_REFUNDED=1, ' +
+          'VERIFIED_INITIAL_HIGH=1, VERIFIED_INITIAL_LOW=1 …',
+      );
     });
 
     it('contador de debug de mídia reseta entre buscas', async () => {
@@ -400,7 +405,7 @@ describe('HistorySearcher', () => {
       expect(midia).toHaveLength(10);
     });
 
-    it('envelope (ephemeralMessage.imageMessage sem legenda): no_text, histograma pela chave externa, sem debug de mídia', async () => {
+    it('envelope (ephemeralMessage.imageMessage sem legenda): no_text, histograma outer>inner e debug de mídia', async () => {
       const h3 = setup();
       const debug = vi.fn();
       h3.deps.debug = debug;
@@ -413,8 +418,31 @@ describe('HistorySearcher', () => {
       const resumo = resumoDe(log);
       log.mockRestore();
       expect(h3.outcomes).toEqual(['no_text']);
-      expect(resumo).toContain('ephemeralMessage=1');
-      expect(debug.mock.calls.map((c) => String(c[0])).some((l) => l.includes('mídia sem texto'))).toBe(false);
+      expect(resumo).toContain('ephemeralMessage>imageMessage=1');
+      const midia = debug.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('mídia sem texto'));
+      expect(midia).toHaveLength(1);
+      expect(midia[0]).toContain('imageMessage');
+      expect(midia[0]).toContain('mimetype');
+    });
+
+    it('documentWithCaptionMessage{documentMessage} sem legenda dispara debug de mídia', async () => {
+      const h3 = setup();
+      const debug = vi.fn();
+      h3.deps.debug = debug;
+      h3.pages.push(
+        [
+          raw('d1', {
+            message: { documentWithCaptionMessage: { message: { documentMessage: { fileName: 'a.pdf' } } } },
+          }),
+        ],
+        [],
+      );
+      await h3.searcher.start();
+      expect(h3.outcomes).toEqual(['no_text']);
+      const midia = debug.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('mídia sem texto'));
+      expect(midia).toHaveLength(1);
+      expect(midia[0]).toContain('documentMessage');
+      expect(midia[0]).toContain('fileName');
     });
   });
 

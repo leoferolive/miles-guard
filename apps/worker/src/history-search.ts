@@ -1,7 +1,13 @@
-import { createMessageFingerprint, OFFER_EXTRACTION_VERSION, type KeywordRule } from '@nossoradar/core';
+import {
+  createMessageFingerprint,
+  OFFER_EXTRACTION_VERSION,
+  unwrapEnvelopes,
+  type KeywordRule,
+  type WAMessageContent,
+} from '@nossoradar/core';
 import type { DetectionInput } from '@nossoradar/db';
 import { HISTORY_SEARCH_DEFAULT_MAX_PAGES, HISTORY_SEARCH_DEFAULT_SINCE_DAYS } from '@nossoradar/shared';
-import type { WAMessage } from '@whiskeysockets/baileys';
+import { WAMessageStubType, type WAMessage } from '@whiskeysockets/baileys';
 
 import { classifyEmptyMessage, evaluateKeywords, extractMessage } from './message-filter.js';
 
@@ -112,6 +118,11 @@ function preview(text: string, max = 40): string {
 function tsMs(message: WAMessage): number | null {
   const raw = message.messageTimestamp;
   return raw ? Number(raw.toString()) * 1000 : null;
+}
+
+/** Nome legível do `messageStubType` (ex.: 20 → GROUP_PARTICIPANT_ADD); número se desconhecido. */
+function stubName(type: number | null | undefined): string {
+  return (type != null ? WAMessageStubType[type] : undefined) ?? String(type);
 }
 
 const MEDIA_DEBUG_LIMIT = 5;
@@ -393,9 +404,10 @@ export class HistorySearcher {
   /** Mídia sem legenda extraída: loga só as chaves do submódulo (diagnóstico de legenda em outro campo). */
   private debugMedia(group: HistoryGroup, message: WAMessage, summary: GroupSummary): void {
     if (!this.deps.debug || summary.mediaDebugged >= MEDIA_DEBUG_LIMIT) return;
-    const content = message.message as Record<string, unknown> | null | undefined;
-    for (const key of ['imageMessage', 'videoMessage', 'documentMessage']) {
-      const sub = content?.[key];
+    if (!message.message) return;
+    const content = unwrapEnvelopes(message.message as unknown as WAMessageContent) as Record<string, unknown>;
+    for (const key of ['imageMessage', 'videoMessage', 'documentMessage', 'ptvMessage']) {
+      const sub = content[key];
       if (sub && typeof sub === 'object') {
         summary.mediaDebugged++;
         this.deps.debug(
@@ -417,12 +429,15 @@ export class HistorySearcher {
     if (!message.message) {
       // Mesma classificação do fluxo ao vivo. Só o tipo do stub entra no histograma (nunca stubParams).
       const outcome = classifyEmptyMessage(message);
-      if (outcome === 'stub') bump(summary.stubTypes, String(message.messageStubType));
+      if (outcome === 'stub') bump(summary.stubTypes, stubName(message.messageStubType));
       return outcome;
     }
     const extracted = extractMessage(message);
     if (extracted.kind === 'no_text') {
-      bump(summary.noTextTypes, [...extracted.keys].sort().join('+') || '(vazio)');
+      // `outer>inner` quando há envelope (ex.: ephemeralMessage>imageMessage); senão só o conteúdo.
+      const outer = extracted.keys.filter((k) => k !== 'messageContextInfo').sort().join('+');
+      const inner = [...extracted.innerKeys].sort().join('+');
+      bump(summary.noTextTypes, (outer !== inner && outer ? `${outer}>${inner}` : inner) || '(vazio)');
       this.debugMedia(group, message, summary);
       return 'no_text';
     }

@@ -3,6 +3,7 @@ import {
   keywordAppliesTo,
   matchKeywords,
   type KeywordRule,
+  unwrapEnvelopes,
   type WAMessageContent,
 } from '@nossoradar/core';
 import { WAMessageStubType, type WAMessage } from '@whiskeysockets/baileys';
@@ -16,7 +17,12 @@ import { safeExtractOffer } from './offer.js';
  */
 
 export type ExtractedMessage =
-  | { kind: 'no_text'; keys: string[] }
+  | {
+      kind: 'no_text';
+      keys: string[];
+      /** Chaves do conteúdo desembrulhado (sem `messageContextInfo`) — diagnóstico do histórico. */
+      innerKeys: string[];
+    }
   | {
       kind: 'ok';
       keys: string[];
@@ -41,7 +47,14 @@ export function classifyEmptyMessage(message: WAMessage): EmptyMessageOutcome {
 export function extractMessage(message: WAMessage): ExtractedMessage {
   const keys = Object.keys(message.message ?? {});
   const text = message.message ? getMessageText(message.message as unknown as WAMessageContent) : null;
-  if (!text || text.trim().length === 0) return { kind: 'no_text', keys };
+  if (!text || text.trim().length === 0) {
+    const innerKeys = message.message
+      ? Object.keys(unwrapEnvelopes(message.message as unknown as WAMessageContent)).filter(
+          (k) => k !== 'messageContextInfo',
+        )
+      : [];
+    return { kind: 'no_text', keys, innerKeys };
+  }
 
   const participant = message.key?.participant ? message.key.participant.split('@')[0] : undefined;
   const sender = message.pushName ?? participant ?? null;
