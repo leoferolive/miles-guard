@@ -150,7 +150,7 @@ function joinNonEmpty(parts: Array<string | null | undefined>): string | null {
  * texto nunca era extraído e a detecção falhava silenciosamente. Guarda de
  * profundidade protege contra envelope cíclico/adversarial (não recorre — itera).
  */
-function unwrapEnvelopes(content: WAMessageContent): WAMessageContent {
+export function unwrapEnvelopes(content: WAMessageContent): WAMessageContent {
   let current = content;
   for (let depth = 0; depth < MAX_UNWRAP_DEPTH; depth++) {
     const inner =

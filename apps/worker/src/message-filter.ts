@@ -3,9 +3,10 @@ import {
   keywordAppliesTo,
   matchKeywords,
   type KeywordRule,
+  unwrapEnvelopes,
   type WAMessageContent,
 } from '@nossoradar/core';
-import type { WAMessage } from '@whiskeysockets/baileys';
+import { WAMessageStubType, type WAMessage } from '@whiskeysockets/baileys';
 
 import { safeExtractOffer } from './offer.js';
 
@@ -16,7 +17,12 @@ import { safeExtractOffer } from './offer.js';
  */
 
 export type ExtractedMessage =
-  | { kind: 'no_text'; keys: string[] }
+  | {
+      kind: 'no_text';
+      keys: string[];
+      /** Chaves do conteúdo desembrulhado (sem `messageContextInfo`) — diagnóstico do histórico. */
+      innerKeys: string[];
+    }
   | {
       kind: 'ok';
       keys: string[];
@@ -28,11 +34,27 @@ export type ExtractedMessage =
       messageTimestamp: Date | null;
     };
 
+/** Desfecho de uma mensagem SEM `message`: falha de descriptografia, notificação de grupo ou vazio inesperado. */
+export type EmptyMessageOutcome = 'decrypt_failed' | 'stub' | 'no_content';
+
+/** Classifica uma mensagem sem conteúdo (`message.message` ausente) pelo `messageStubType`. */
+export function classifyEmptyMessage(message: WAMessage): EmptyMessageOutcome {
+  const stubType = message.messageStubType;
+  return stubType === WAMessageStubType.CIPHERTEXT ? 'decrypt_failed' : stubType ? 'stub' : 'no_content';
+}
+
 /** Texto + remetente + horário de uma mensagem que TEM conteúdo (`message.message`). */
 export function extractMessage(message: WAMessage): ExtractedMessage {
   const keys = Object.keys(message.message ?? {});
   const text = message.message ? getMessageText(message.message as unknown as WAMessageContent) : null;
-  if (!text || text.trim().length === 0) return { kind: 'no_text', keys };
+  if (!text || text.trim().length === 0) {
+    const innerKeys = message.message
+      ? Object.keys(unwrapEnvelopes(message.message as unknown as WAMessageContent)).filter(
+          (k) => k !== 'messageContextInfo',
+        )
+      : [];
+    return { kind: 'no_text', keys, innerKeys };
+  }
 
   const participant = message.key?.participant ? message.key.participant.split('@')[0] : undefined;
   const sender = message.pushName ?? participant ?? null;

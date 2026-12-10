@@ -27,7 +27,6 @@ import { NOTIFY_CHANNELS, type HistorySearchRequest } from '@nossoradar/shared';
 import {
   DisconnectReason,
   makeWASocket,
-  WAMessageStubType,
   useMultiFileAuthState,
   type BaileysEventMap,
   type WAMessage,
@@ -44,7 +43,7 @@ import {
   upsertMessagesCounter,
 } from './metrics.js';
 import { HistorySearcher, type HistoryAnchor } from './history-search.js';
-import { evaluateKeywords, extractMessage } from './message-filter.js';
+import { classifyEmptyMessage, evaluateKeywords, extractMessage } from './message-filter.js';
 import { formatAlertTime, formatDetectionAlert, TelegramNotifier } from './telegram.js';
 
 /** Teto para a consulta do histórico de preço: o alerta não espera mais que isso. */
@@ -396,8 +395,7 @@ export class WhatsAppWorker {
     // assunto etc., via upsert 'append') e vazio sem stub (inesperado).
     if (!message.message) {
       const stubType = message.messageStubType;
-      const outcome: MessageOutcome =
-        stubType === WAMessageStubType.CIPHERTEXT ? 'decrypt_failed' : stubType ? 'stub' : 'no_content';
+      const outcome: MessageOutcome = classifyEmptyMessage(message);
       this.recordOutcome(jid, outcome);
       const msgId = message.key?.id ?? 'n/a';
       if (outcome === 'stub') {
