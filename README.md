@@ -49,10 +49,15 @@ Requisitos: **Node ≥ 20**, **pnpm ≥ 9**, Docker (para o Postgres).
 ```bash
 pnpm install
 cp .env.example .env                          # ajuste DATABASE_URL, Telegram etc.
+set -a; source .env; set +a                   # exporta o .env da raiz no shell (ver nota abaixo)
 docker compose up -d postgres                 # Postgres 17 em localhost:5432 (nossoradar/nossoradar)
 pnpm -C packages/db db:migrate                # aplica as migrations
 pnpm dev                                      # worker + api + web (Vite em http://localhost:5173)
 ```
+
+> O `.env` da raiz **não é carregado sozinho**: `@nossoradar/db` exige `DATABASE_URL` já no import (antes do
+> `dotenv` de cada app), e cada processo roda na pasta do seu pacote. Por isso exporte as variáveis no shell
+> (`set -a; source .env; set +a`) antes de `db:migrate`/`pnpm dev`.
 
 Em dev, o login aceita o `AUTH_EMAIL` configurado com a senha `dev` **se `AUTH_PASSWORD_HASH` não estiver definida**
 (remova ou comente a linha no `.env`; definida **vazia**, o default não se aplica e o login dá 401). Ou gere um hash:
