@@ -78,4 +78,6 @@ pnpm format                                   # prettier --write
   HPA/KEDA/múltiplas réplicas; `connect()` é serializado para não abrir dois sockets.
 - **Pareamento WhatsApp**: o worker tenta **5 reconexões** e então para com status `exhausted`. Para retomar, use
   o botão **"Gerar novo QR"** no Painel → `POST /api/connection/reconnect` (NOTIFY `reconnect_requested`).
-  Reinícios normais reconectam pela Sessão do PVC, **sem novo QR**.
+  O botão faz **logout + limpa a Sessão do PVC + novo QR** (exige escanear de novo) e também aparece com a
+  sessão `connected` (com confirmação), para curar sessão "conectada mas surda". Reinícios normais
+  reconectam pela Sessão do PVC, **sem novo QR**.

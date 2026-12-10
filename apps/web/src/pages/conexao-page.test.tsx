@@ -67,13 +67,39 @@ describe('ConexaoPage — botão "Gerar novo QR"', () => {
     expect(await screen.findByRole('button', { name: /gerar novo qr/i })).toBeInTheDocument();
   });
 
-  it('NÃO renderiza o botão quando conectado', async () => {
+  it('renderiza o botão quando conectado; confirmar chama requestReconnect', async () => {
     getConnectionMock.mockResolvedValue(stateWith('connected'));
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const user = userEvent.setup();
 
     render(<ConexaoPage />);
 
-    // espera a carga inicial resolver
+    await user.click(await screen.findByRole('button', { name: /gerar novo qr/i }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/exige escanear um novo QR/));
+    await waitFor(() => expect(requestReconnectMock).toHaveBeenCalledTimes(1));
+    confirm.mockRestore();
+  });
+
+  it('conectado + confirmação negada → NÃO chama requestReconnect', async () => {
+    getConnectionMock.mockResolvedValue(stateWith('connected'));
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const user = userEvent.setup();
+
+    render(<ConexaoPage />);
+
+    await user.click(await screen.findByRole('button', { name: /gerar novo qr/i }));
+    expect(confirm).toHaveBeenCalled();
+    expect(requestReconnectMock).not.toHaveBeenCalled();
+    confirm.mockRestore();
+  });
+
+  it.each(['qr', 'connecting'] as const)('NÃO renderiza o botão quando %s', async (status) => {
+    getConnectionMock.mockResolvedValue(stateWith(status));
+
+    render(<ConexaoPage />);
+
     await waitFor(() => expect(getConnectionMock).toHaveBeenCalled());
+    await screen.findByText(/Sessão WhatsApp/);
     expect(screen.queryByRole('button', { name: /gerar novo qr/i })).not.toBeInTheDocument();
   });
 });

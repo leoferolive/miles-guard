@@ -9,7 +9,8 @@ import { useRealtime } from '@/hooks/use-realtime';
 import { radarService } from '@/services/radar.service';
 
 const STATUS_HELP: Record<ConnectionState['status'], string> = {
-  connected: 'O worker está pareado e monitorando os grupos.',
+  connected:
+    'O worker está pareado e monitorando os grupos. Se as mensagens pararam de chegar, gere um novo QR para reparear.',
   connecting: 'Estabelecendo conexão com o WhatsApp…',
   qr: 'Abra o WhatsApp no celular, vá em Aparelhos conectados e escaneie o código abaixo.',
   disconnected: 'Sem sessão ativa. Gere um novo QR para parear novamente.',
@@ -40,6 +41,15 @@ export const ConexaoPage = () => {
   useRealtime(() => void load(), NOTIFY_CHANNELS.connectionState);
 
   const handleReconnect = useCallback(async () => {
+    // Com a sessão ativa, o repareamento faz logout e exige escanear um novo QR.
+    if (
+      state?.status === 'connected' &&
+      !window.confirm(
+        'Isso desconecta a sessão atual do WhatsApp e exige escanear um novo QR pelo celular. Continuar?',
+      )
+    ) {
+      return;
+    }
     setReconnecting(true);
     setError(null);
     try {
@@ -49,10 +59,11 @@ export const ConexaoPage = () => {
     } finally {
       setReconnecting(false);
     }
-  }, []);
+  }, [state?.status]);
 
-  // Sem QR ativo (desconectado ou esgotado) → oferece gerar um novo ciclo de QR.
-  const canReconnect = state?.status === 'disconnected' || state?.status === 'exhausted';
+  // Oferece repareamento (novo QR) exceto quando já há QR na tela ou está conectando.
+  const canReconnect =
+    state?.status === 'disconnected' || state?.status === 'exhausted' || state?.status === 'connected';
 
   return (
     <AppShell

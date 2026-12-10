@@ -24,9 +24,9 @@ export const connectionRoutes: FastifyPluginAsync = async (fastify) => {
   });
 
   /**
-   * POST /api/connection/reconnect (protegido) → pede ao worker que reset e inicie
-   * um novo ciclo de QR (NOTIFY reconnect_requested). Usado pelo botão "Gerar novo QR"
-   * quando as tentativas se esgotaram (`exhausted`) ou a sessão está `disconnected`.
+   * POST /api/connection/reconnect (protegido) → pede ao worker um repareamento
+   * limpo (logout + limpa a Sessão + novo QR; NOTIFY reconnect_requested). Usado pelo botão
+   * "Gerar novo QR" (`disconnected`, `exhausted` ou `connected`, esta última com confirmação).
    *
    * Rate-limit estrito por-rota (5/min por IP) contra thrash por cliques repetidos —
    * cada reconnect derruba e recria o socket Baileys. Sem efeito em testes (plugin global off).
