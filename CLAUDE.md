@@ -15,7 +15,7 @@ Glossário do domínio: ver [`CONTEXT.md`](./CONTEXT.md). Decisões de arquitetu
 
 Monorepo pnpm + turbo. Os processos **não se falam diretamente** — conversam via **Postgres** (durável) +
 **`LISTEN/NOTIFY`** (efêmero, sem Redis). Canais NOTIFY em `packages/shared/src/channels.ts`
-(`config_changed`, `refresh_groups`, `reconnect_requested`, ...).
+(`config_changed`, `refresh_groups`, `reconnect_requested`, `history_search_requested`, ...).
 
 - **`apps/worker`** — **singleton** (`replicas:1` + `strategy:Recreate` + PVC de sessão; nunca escalar/autoescalar).
   Mantém a conexão Baileys, aplica o filtro por JID, grava `detections` e dispara o Alerta de Detecção no Telegram.
@@ -70,7 +70,37 @@ pnpm format                                   # prettier --write
   `initContainer db-migrate` roda as migrations antes do app. Ver [`k8s/README.md`](./k8s/README.md).
 - **CI = GitHub Actions** (`.github/workflows/`): `ci.yml` (build/type-check/test em `ubuntu-latest`); build/push
   das imagens arm64 em runners **hospedados `ubuntu-24.04-arm`** → GHCR → `kubectl` via Tailscale.
+- **Release em prod**: merge no `master` → tag anotada `vX.Y.Z` → `gh workflow run deploy-prod.yml -f tag=vX.Y.Z`
+  (Environment `production` pode pedir aprovação manual). PRs recebem review do Codex via comentário `@codex review`.
 - Go-live / rollback: ver [`docs/CUTOVER.md`](./docs/CUTOVER.md).
+
+## Busca no histórico (PR #26/#27)
+
+O worker busca mensagens **antigas** dos grupos monitorados pedindo ao celular (`sock.fetchMessageHistory`, histórico
+on-demand do Baileys) — útil para preencher keyword nova ou ofertas perdidas. Disparo só por NOTIFY (sem UI):
+
+```sql
+NOTIFY history_search_requested, '{"groupJid":"<jid>@g.us","maxPages":200,"sinceDays":180}';
+NOTIFY history_search_requested;   -- todos os grupos monitorados, defaults (40 páginas de 50, 90 dias)
+```
+
+- Usa a **mesma lógica do ao vivo** (`apps/worker/src/message-filter.ts`); match vira detecção com `detected_at` =
+  horário original e `notified_telegram=false` (**sem Telegram**). Idempotente por `(group_jid, message_id)`.
+- **Âncora**: última mensagem do grupo vista **desde o boot**; sem ela, cai na última detecção do banco (log avisa) e
+  pula o que é mais novo que ela — prefira disparar depois de chegar uma mensagem ao vivo do grupo.
+- Exige **celular online**; para em página vazia/timeout 30s/`maxPages`/`sinceDays`; um job por vez; aborta se a
+  conexão cair. O resumo por grupo no log traz histogramas de stubs e de mensagens sem texto (por tipo).
+
+## Diagnóstico em produção
+
+- Logs: `kubectl -n nossoradar logs deploy/nossoradar-worker` (linhas `[worker] ...`; Baileys em JSON `"class":"baileys"`).
+  `[worker] recebida em "<grupo>"` = toda mensagem de grupo monitorado que chegou (só metadados).
+- Banco: `kubectl -n nossoradar exec -i nossoradar-postgres-0 -- sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'`.
+- Métricas (`/metrics` do worker; Prometheus em `monitoring/kps-prometheus`):
+  `nossoradar_worker_upsert_messages_total{group_jid,upsert_type}` (chegou do Baileys, antes de qualquer filtro),
+  `nossoradar_worker_monitored_messages_total{group_jid,outcome}` (`detected`/`no_match`/`out_of_category`/`dedup`/
+  `no_text`/`no_content`/`decrypt_failed`/`stub`) e `nossoradar_worker_history_messages_total{group_jid,outcome}`.
+- **Oferta não alertada?** Se não há `recebida em` no horário, o WhatsApp nem entregou (não é o filtro).
 
 ## Gotchas
 
@@ -81,3 +111,10 @@ pnpm format                                   # prettier --write
   O botão faz **logout + limpa a Sessão do PVC + novo QR** (exige escanear de novo), sempre com confirmação, e
   aparece também com a sessão `connected`, para curar sessão "conectada mas surda". Reinícios normais
   reconectam pela Sessão do PVC, **sem novo QR**.
+- **Sessão "conectada mas surda"**: status `connected`, mas zero `recebida em`/eventos do Baileys por horas (visto em
+  09/12/2026 após um `statusCode=428`). Reinício não resolve; **reparear** (botão "Gerar novo QR") resolve.
+- **Grupo específico não entrega** (outros sim): o remetente ainda não enviou a chave do grupo
+  (`senderKeyDistributionMessage`) ao dispositivo vinculado — costuma vir na próxima postagem dele após o pareamento.
+- **Nome no Painel ≠ nome no WhatsApp**: o filtro é por **JID**; `monitored_groups.name` pode ficar desatualizado
+  (ex.: "IURI INDICA - OFERTAS #5" é o grupo "OFERTAS - Iuri Indica #54"). Confira em `whatsapp_groups`.
+- **Detecções vindas do histórico** aparecem no Painel como "não notificado" e na data original (não no topo).
