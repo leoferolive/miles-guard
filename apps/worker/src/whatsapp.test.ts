@@ -17,6 +17,7 @@ vi.mock('./env.js', () => ({
 vi.mock('node:fs/promises', () => ({
   mkdir: vi.fn(async () => undefined),
   rm: vi.fn(async () => undefined),
+  readdir: vi.fn(async () => ['creds.json', 'app-state-sync-key-1.json']),
 }));
 
 vi.mock('@nossoradar/db', () => ({
@@ -59,6 +60,7 @@ interface FakeSock {
   ended: boolean;
   ev: { on: ReturnType<typeof vi.fn> };
   end: ReturnType<typeof vi.fn>;
+  logout: ReturnType<typeof vi.fn>;
 }
 
 const liveSockets = new Set<number>();
@@ -73,6 +75,7 @@ const makeWASocket = vi.fn((_config?: Record<string, unknown>): FakeSock => {
     id,
     ended: false,
     ev: { on: vi.fn() },
+    logout: vi.fn(async () => undefined),
     end: vi.fn(function (this: FakeSock) {
       this.ended = true;
       liveSockets.delete(id);
@@ -102,6 +105,7 @@ vi.mock('@whiskeysockets/baileys', () => ({
 }));
 
 const { WhatsAppWorker } = await import('./whatsapp.js');
+const fsMock = await import('node:fs/promises');
 const dbMock = await import('@nossoradar/db');
 const metricsMock = await import('./metrics.js');
 const { formatDetectionAlert } = await import('./telegram.js');
@@ -190,6 +194,95 @@ describe('WhatsAppWorker.connect() — serialização (ADR-0004)', () => {
 
     expect(maxConcurrentLive).toBe(1);
     expect(liveSockets.size).toBe(1);
+  });
+});
+
+describe('WhatsAppWorker.requestReconnect() — repareamento limpo', () => {
+  beforeEach(() => {
+    liveSockets.clear();
+    maxConcurrentLive = 0;
+    sockSeq = 0;
+    pendingVersionResolvers = [];
+    makeWASocket.mockClear();
+    resolveWaVersion.mockClear();
+    vi.mocked(fsMock.rm).mockClear();
+    // versão resolve na hora nestes testes
+    resolveWaVersion.mockImplementation(async () => ({ version: [2, 3000, 0], source: 'wa-web' }));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    resolveWaVersion.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          pendingVersionResolvers.push(() => resolve({ version: [2, 3000, 0], source: 'wa-web' }));
+        }),
+    );
+  });
+
+  /** Conecta e simula o evento `open`; devolve o socket e o handler de connection.update. */
+  async function openWorker() {
+    const worker = new WhatsAppWorker();
+    await worker.connect();
+    const sock = makeWASocket.mock.results[0]?.value as FakeSock;
+    const handler = sock.ev.on.mock.calls.find((c) => c[0] === 'connection.update')?.[1] as (
+      u: Record<string, unknown>,
+    ) => void;
+    handler({ connection: 'open' });
+    await flush();
+    return { worker, sock, handler };
+  }
+
+  it('com conexão aberta: faz logout, limpa a sessão e conecta UMA vez (401 do logout é ignorado)', async () => {
+    const { worker, sock, handler } = await openWorker();
+    sock.logout.mockImplementation(async () => {
+      // o logout real dispara close/401 no socket antigo
+      handler({ connection: 'close', lastDisconnect: { error: { output: { statusCode: 401 } } } });
+    });
+
+    await worker.requestReconnect();
+    await flush();
+
+    expect(sock.logout).toHaveBeenCalledTimes(1);
+    // 2x: um rm por arquivo do mock de readdir (creds.json + app-state-sync-key-1.json).
+    expect(fsMock.rm).toHaveBeenCalledTimes(2);
+    expect(makeWASocket).toHaveBeenCalledTimes(2); // 1 inicial + 1 do repareamento
+    expect(maxConcurrentLive).toBe(1);
+    expect(liveSockets.size).toBe(1);
+  });
+
+  it('logout que lança: ainda limpa a sessão e conecta', async () => {
+    const { worker, sock } = await openWorker();
+    sock.logout.mockRejectedValue(new Error('sem rede'));
+
+    await worker.requestReconnect();
+
+    expect(fsMock.rm).toHaveBeenCalledTimes(2);
+    expect(makeWASocket).toHaveBeenCalledTimes(2);
+  });
+
+  it('logout que expira (10s): segue em frente', async () => {
+    const { worker, sock } = await openWorker();
+    sock.logout.mockImplementation(() => new Promise(() => undefined));
+    vi.useFakeTimers();
+
+    const p = worker.requestReconnect();
+    await vi.advanceTimersByTimeAsync(10_000);
+    vi.useRealTimers();
+    await p;
+
+    expect(fsMock.rm).toHaveBeenCalledTimes(2);
+    expect(makeWASocket).toHaveBeenCalledTimes(2);
+  });
+
+  it('sem socket/desconectado: não chama logout, limpa e conecta', async () => {
+    const worker = new WhatsAppWorker();
+    await worker.requestReconnect();
+
+    expect(fsMock.rm).toHaveBeenCalledTimes(2);
+    expect(makeWASocket).toHaveBeenCalledTimes(1);
+    const sock = makeWASocket.mock.results[0]?.value as FakeSock;
+    expect(sock.logout).not.toHaveBeenCalled();
   });
 });
 

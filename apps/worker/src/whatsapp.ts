@@ -76,6 +76,11 @@ interface MonitoredGroup {
   keywords: KeywordRule[];
 }
 
+/** Tempo máximo esperando o logout do WhatsApp no repareamento. */
+const LOGOUT_TIMEOUT_MS = 10_000;
+/** Teto da espera por gravações de credenciais pendentes antes de limpar a Sessão. */
+const CRED_WRITE_DRAIN_TIMEOUT_MS = 5_000;
+
 /**
  * Worker WhatsApp (singleton — ADR-0004). Mantém UMA conexão Baileys, aplica o filtro
  * por JID e grava Detecções no Postgres, notificando via LISTEN/NOTIFY e Telegram.
@@ -87,6 +92,10 @@ interface MonitoredGroup {
 export class WhatsAppWorker {
   private sock: WASocket | null = null;
   private generation = 0;
+  /** Repareamento em curso (logout → limpeza → connect); pedidos concorrentes reusam a mesma promise. */
+  private repairInFlight: Promise<void> | null = null;
+  /** Gravações de credenciais em andamento (drenadas antes de apagar a Sessão no repareamento). */
+  private readonly pendingCredWrites = new Set<Promise<void>>();
   private monitored = new Map<string, MonitoredGroup>();
   private readonly dedup = new Map<string, number>();
   private readonly telegram = new TelegramNotifier();
@@ -202,7 +211,15 @@ export class WhatsAppWorker {
     });
     this.sock = sock;
 
-    sock.ev.on('creds.update', saveCreds);
+    // Filtrado por generation: creds.update de socket obsoleto não ressuscita a Sessão apagada.
+    sock.ev.on('creds.update', () => {
+      if (gen !== this.generation) return;
+      // Rastreia a gravação: o repareamento espera as pendentes antes de apagar a Sessão.
+      const p: Promise<void> = saveCreds()
+        .catch((err) => console.warn('[worker] falha ao salvar credenciais:', err))
+        .finally(() => this.pendingCredWrites.delete(p));
+      this.pendingCredWrites.add(p);
+    });
     sock.ev.on('connection.update', (u) => {
       if (gen === this.generation) void this.onConnectionUpdate(u);
     });
@@ -216,18 +233,78 @@ export class WhatsAppWorker {
   }
 
   /**
-   * Reconexão manual (botão "Gerar novo QR" no Painel, via NOTIFY reconnect_requested).
-   * Zera o contador de tentativas e inicia um ciclo limpo (`connect()` já derruba o
-   * socket anterior). Idempotente: chamadas repetidas apenas reiniciam o ciclo.
+   * Repareamento manual (botão "Gerar novo QR" no Painel, via NOTIFY reconnect_requested).
+   * Faz logout (remove o aparelho vinculado no celular, best-effort), apaga a Sessão do
+   * PVC e abre um novo ciclo, que emite QR. Cobre também a sessão "conectada mas surda".
+   * Idempotente: pedidos durante um repareamento em curso são coalescidos nele.
+   *
+   * Anti-duplo-connect (ADR-0004): antes do logout incrementa `generation`, então o
+   * `connection.update` close/401 do próprio logout é descartado pelo filtro de geração
+   * (não dispara `clearSession` + `scheduleReconnect`). Só o `connect()` daqui resulta.
    */
-  async requestReconnect(): Promise<void> {
+  requestReconnect(): Promise<void> {
+    // Coalesce: um 2º NOTIFY durante o ciclo (logout pendente) não pode criar a conexão
+    // nova nem deixar o teardown/clearSession atrasado do 1º destruir esse pareamento.
+    if (this.repairInFlight) {
+      console.log('[worker] repareamento já em andamento — pedido ignorado.');
+      return this.repairInFlight;
+    }
+    const run = this.doRequestReconnect().finally(() => {
+      if (this.repairInFlight === run) this.repairInFlight = null;
+    });
+    this.repairInFlight = run;
+    return run;
+  }
+
+  private async doRequestReconnect(): Promise<void> {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     this.reconnectAttempts = 0;
     this.stopped = false;
-    console.log('[worker] reconexão manual solicitada — iniciando novo ciclo de QR.');
+    console.log('[worker] repareamento solicitado — encerrando sessão atual e gerando novo QR.');
+
+    const sock = this.sock;
+    if (sock && this.connectionOpen) {
+      this.generation += 1; // invalida os listeners do socket atual (ignora o 401 do logout)
+      this.connectionOpen = false;
+      this.history.abort('repareamento solicitado');
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          sock.logout(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('timeout no logout')), LOGOUT_TIMEOUT_MS);
+          }),
+        ]);
+      } catch (err) {
+        console.warn('[worker] logout falhou/expirou — seguindo com a limpeza da sessão local:', err);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    // Sempre encerra o socket antigo ANTES de apagar a Sessão (logout ok, erro ou timeout):
+    // nada do socket velho pode regravar creds.json depois da limpeza.
+    this.teardownSocket();
+    // Um saveCreds já iniciado não é barrado pelo filtro de generation: espera terminar
+    // (com teto) para não recriar creds.json depois da limpeza.
+    if (this.pendingCredWrites.size > 0) {
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled([...this.pendingCredWrites]),
+        new Promise<void>((resolve) => {
+          drainTimer = setTimeout(resolve, CRED_WRITE_DRAIN_TIMEOUT_MS);
+        }),
+      ]);
+      if (drainTimer) clearTimeout(drainTimer);
+    }
+    try {
+      await this.clearSession();
+    } catch (err) {
+      console.warn('[worker] não foi possível limpar a sessão local:', err);
+    }
     await this.connect();
   }
 

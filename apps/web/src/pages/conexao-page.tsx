@@ -9,11 +9,13 @@ import { useRealtime } from '@/hooks/use-realtime';
 import { radarService } from '@/services/radar.service';
 
 const STATUS_HELP: Record<ConnectionState['status'], string> = {
-  connected: 'O worker está pareado e monitorando os grupos.',
+  connected:
+    'O worker está pareado e monitorando os grupos. Se as mensagens pararam de chegar, gere um novo QR para reparear.',
   connecting: 'Estabelecendo conexão com o WhatsApp…',
   qr: 'Abra o WhatsApp no celular, vá em Aparelhos conectados e escaneie o código abaixo.',
-  disconnected: 'Sem sessão ativa. Gere um novo QR para parear novamente.',
-  exhausted: 'Tentativas de QR esgotadas — gere um novo QR.',
+  disconnected:
+    'Sem conexão no momento. O worker tenta reconectar sozinho; o botão força um novo pareamento (apaga a sessão e exige escanear um novo QR).',
+  exhausted: 'Tentativas de conexão esgotadas — gere um novo QR (exige escanear de novo).',
 };
 
 /** Tela Conexão: status da Sessão WhatsApp + QR escaneável (push via WebSocket). */
@@ -40,6 +42,14 @@ export const ConexaoPage = () => {
   useRealtime(() => void load(), NOTIFY_CHANNELS.connectionState);
 
   const handleReconnect = useCallback(async () => {
+    // O repareamento desvincula o aparelho e apaga a sessão: confirma em qualquer estado.
+    if (
+      !window.confirm(
+        'Isso desvincula o aparelho atual do WhatsApp, apaga a sessão salva e exige escanear um novo QR pelo celular. Continuar?',
+      )
+    ) {
+      return;
+    }
     setReconnecting(true);
     setError(null);
     try {
@@ -51,8 +61,9 @@ export const ConexaoPage = () => {
     }
   }, []);
 
-  // Sem QR ativo (desconectado ou esgotado) → oferece gerar um novo ciclo de QR.
-  const canReconnect = state?.status === 'disconnected' || state?.status === 'exhausted';
+  // Oferece repareamento (novo QR) exceto quando já há QR na tela ou está conectando.
+  const canReconnect =
+    state?.status === 'disconnected' || state?.status === 'exhausted' || state?.status === 'connected';
 
   return (
     <AppShell
