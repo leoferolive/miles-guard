@@ -92,6 +92,8 @@ const CRED_WRITE_DRAIN_TIMEOUT_MS = 5_000;
 export class WhatsAppWorker {
   private sock: WASocket | null = null;
   private generation = 0;
+  /** Repareamento em curso (logout → limpeza → connect); pedidos concorrentes reusam a mesma promise. */
+  private repairInFlight: Promise<void> | null = null;
   /** Gravações de credenciais em andamento (drenadas antes de apagar a Sessão no repareamento). */
   private readonly pendingCredWrites = new Set<Promise<void>>();
   private monitored = new Map<string, MonitoredGroup>();
@@ -234,13 +236,27 @@ export class WhatsAppWorker {
    * Repareamento manual (botão "Gerar novo QR" no Painel, via NOTIFY reconnect_requested).
    * Faz logout (remove o aparelho vinculado no celular, best-effort), apaga a Sessão do
    * PVC e abre um novo ciclo, que emite QR. Cobre também a sessão "conectada mas surda".
-   * Idempotente: chamadas repetidas apenas reiniciam o ciclo.
+   * Idempotente: pedidos durante um repareamento em curso são coalescidos nele.
    *
    * Anti-duplo-connect (ADR-0004): antes do logout incrementa `generation`, então o
    * `connection.update` close/401 do próprio logout é descartado pelo filtro de geração
    * (não dispara `clearSession` + `scheduleReconnect`). Só o `connect()` daqui resulta.
    */
-  async requestReconnect(): Promise<void> {
+  requestReconnect(): Promise<void> {
+    // Coalesce: um 2º NOTIFY durante o ciclo (logout pendente) não pode criar a conexão
+    // nova nem deixar o teardown/clearSession atrasado do 1º destruir esse pareamento.
+    if (this.repairInFlight) {
+      console.log('[worker] repareamento já em andamento — pedido ignorado.');
+      return this.repairInFlight;
+    }
+    const run = this.doRequestReconnect().finally(() => {
+      if (this.repairInFlight === run) this.repairInFlight = null;
+    });
+    this.repairInFlight = run;
+    return run;
+  }
+
+  private async doRequestReconnect(): Promise<void> {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

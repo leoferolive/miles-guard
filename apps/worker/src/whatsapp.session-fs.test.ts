@@ -212,4 +212,34 @@ describe("repareamento — limpeza real da Sessão", () => {
     expect(dirAtAuthLoad[1]).toEqual([]);
     expect(readdirSync(sessionDir)).toEqual([]);
   });
+
+  it("dois pedidos com o logout do 1º pendente: coalescidos num só ciclo; 3º pedido depois roda normal", async () => {
+    seedSession();
+    const worker = await openWorker();
+    let soltaLogout!: () => void;
+    socks[0]!.logout.mockImplementation(
+      () => new Promise<void>((r) => (soltaLogout = r)),
+    );
+
+    const p1 = worker.requestReconnect();
+    await flush();
+    const p2 = worker.requestReconnect(); // chega durante o logout do 1º
+    await flush();
+    expect(socks).toHaveLength(1); // nada de conexão nova antes do logout terminar
+    soltaLogout();
+    await Promise.all([p1, p2]);
+    await flush();
+
+    expect(socks[0]!.logout).toHaveBeenCalledTimes(1);
+    expect(socks).toHaveLength(2); // só +1 socket
+    expect(dirAtAuthLoad).toHaveLength(2);
+    expect(socks[1]!.end).not.toHaveBeenCalled(); // o pareamento novo não foi destruído
+
+    // 3º pedido depois do fim do 1º ciclo roda normalmente
+    socks[1]!.handlers["connection.update"]!({ connection: "open" });
+    await flush();
+    await worker.requestReconnect();
+    expect(socks).toHaveLength(3);
+    expect(socks[1]!.logout).toHaveBeenCalledTimes(1);
+  });
 });
