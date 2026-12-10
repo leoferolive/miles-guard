@@ -205,7 +205,10 @@ export class WhatsAppWorker {
     });
     this.sock = sock;
 
-    sock.ev.on('creds.update', saveCreds);
+    // Filtrado por generation: creds.update de socket obsoleto não ressuscita a Sessão apagada.
+    sock.ev.on('creds.update', () => {
+      if (gen === this.generation) void saveCreds();
+    });
     sock.ev.on('connection.update', (u) => {
       if (gen === this.generation) void this.onConnectionUpdate(u);
     });
@@ -257,6 +260,9 @@ export class WhatsAppWorker {
       }
     }
 
+    // Sempre encerra o socket antigo ANTES de apagar a Sessão (logout ok, erro ou timeout):
+    // nada do socket velho pode regravar creds.json depois da limpeza.
+    this.teardownSocket();
     try {
       await this.clearSession();
     } catch (err) {

@@ -156,7 +156,7 @@ describe("repareamento — limpeza real da Sessão", () => {
     expect(socks[0]!.logout).toHaveBeenCalledTimes(1);
   });
 
-  it("corrida: creds.update do socket ANTIGO em voo recria creds.json antes do novo connect ler (sem filtro de generation)", async () => {
+  it("corrida: creds.update do socket ANTIGO (generation obsoleta) NÃO recria creds.json", async () => {
     seedSession();
     const worker = await openWorker();
     const oldCredsUpdate = socks[0]!.handlers["creds.update"]!;
@@ -170,7 +170,23 @@ describe("repareamento — limpeza real da Sessão", () => {
 
     await worker.requestReconnect();
 
-    // Documenta o bug: sessão "velha" ressuscitada no diretório lido pelo novo connect.
-    expect(dirAtAuthLoad[1]).toContain("creds.json");
+    // Listener filtrado por generation: nada ressuscita no diretório lido pelo novo connect.
+    expect(dirAtAuthLoad[1]).toEqual([]);
+  });
+
+  it("logout que lança: o socket antigo é encerrado (end) antes de limpar a sessão", async () => {
+    seedSession();
+    const worker = await openWorker();
+    socks[0]!.logout.mockRejectedValue(new Error("sem rede"));
+    let endChamadoAntesDaLimpeza = false;
+    // `sub` ainda existe se a limpeza não começou; observa no instante da limpeza.
+    socks[0]!.end.mockImplementation(() => {
+      endChamadoAntesDaLimpeza = readdirSync(sessionDir).includes("creds.json");
+    });
+
+    await worker.requestReconnect();
+
+    expect(endChamadoAntesDaLimpeza).toBe(true);
+    expect(readdirSync(sessionDir)).toEqual([]);
   });
 });

@@ -244,6 +244,7 @@ describe('WhatsAppWorker.requestReconnect() — repareamento limpo', () => {
     await flush();
 
     expect(sock.logout).toHaveBeenCalledTimes(1);
+    // 2x: um rm por arquivo do mock de readdir (creds.json + app-state-sync-key-1.json).
     expect(fsMock.rm).toHaveBeenCalledTimes(2);
     expect(makeWASocket).toHaveBeenCalledTimes(2); // 1 inicial + 1 do repareamento
     expect(maxConcurrentLive).toBe(1);

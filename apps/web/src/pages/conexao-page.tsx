@@ -13,8 +13,9 @@ const STATUS_HELP: Record<ConnectionState['status'], string> = {
     'O worker está pareado e monitorando os grupos. Se as mensagens pararam de chegar, gere um novo QR para reparear.',
   connecting: 'Estabelecendo conexão com o WhatsApp…',
   qr: 'Abra o WhatsApp no celular, vá em Aparelhos conectados e escaneie o código abaixo.',
-  disconnected: 'Sem sessão ativa. Gere um novo QR para parear novamente.',
-  exhausted: 'Tentativas de QR esgotadas — gere um novo QR.',
+  disconnected:
+    'Sem conexão no momento. O worker tenta reconectar sozinho; o botão força um novo pareamento (apaga a sessão e exige escanear um novo QR).',
+  exhausted: 'Tentativas de conexão esgotadas — gere um novo QR (exige escanear de novo).',
 };
 
 /** Tela Conexão: status da Sessão WhatsApp + QR escaneável (push via WebSocket). */
@@ -41,11 +42,10 @@ export const ConexaoPage = () => {
   useRealtime(() => void load(), NOTIFY_CHANNELS.connectionState);
 
   const handleReconnect = useCallback(async () => {
-    // Com a sessão ativa, o repareamento faz logout e exige escanear um novo QR.
+    // O repareamento desvincula o aparelho e apaga a sessão: confirma em qualquer estado.
     if (
-      state?.status === 'connected' &&
       !window.confirm(
-        'Isso desconecta a sessão atual do WhatsApp e exige escanear um novo QR pelo celular. Continuar?',
+        'Isso desvincula o aparelho atual do WhatsApp, apaga a sessão salva e exige escanear um novo QR pelo celular. Continuar?',
       )
     ) {
       return;
@@ -59,7 +59,7 @@ export const ConexaoPage = () => {
     } finally {
       setReconnecting(false);
     }
-  }, [state?.status]);
+  }, []);
 
   // Oferece repareamento (novo QR) exceto quando já há QR na tela ou está conectando.
   const canReconnect =

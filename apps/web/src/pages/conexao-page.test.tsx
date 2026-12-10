@@ -46,6 +46,7 @@ describe('ConexaoPage — botão "Gerar novo QR"', () => {
 
   it("renderiza o botão quando o status é exhausted e chama requestReconnect ao clicar", async () => {
     getConnectionMock.mockResolvedValue(stateWith("exhausted"));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     const user = userEvent.setup();
 
     render(<ConexaoPage />);
@@ -55,10 +56,12 @@ describe('ConexaoPage — botão "Gerar novo QR"', () => {
     });
     expect(button).toBeInTheDocument();
     // mensagem clara de tentativas esgotadas
-    expect(screen.getByText(/tentativas de qr esgotadas/i)).toBeInTheDocument();
+    expect(screen.getByText(/tentativas de conexão esgotadas/i)).toBeInTheDocument();
 
     await user.click(button);
     await waitFor(() => expect(requestReconnectMock).toHaveBeenCalledTimes(1));
+    expect(confirm).toHaveBeenCalledTimes(1);
+    confirm.mockRestore();
   });
 
   it("renderiza o botão quando o status é disconnected", async () => {
@@ -103,7 +106,7 @@ describe('ConexaoPage — botão "Gerar novo QR"', () => {
     },
   );
 
-  it("disconnected: NÃO pede confirmação e chama requestReconnect direto", async () => {
+  it("disconnected: pede confirmação e chama requestReconnect ao confirmar", async () => {
     getConnectionMock.mockResolvedValue(stateWith("disconnected"));
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     const user = userEvent.setup();
@@ -112,7 +115,7 @@ describe('ConexaoPage — botão "Gerar novo QR"', () => {
       await screen.findByRole("button", { name: /gerar novo qr/i }),
     );
     await waitFor(() => expect(requestReconnectMock).toHaveBeenCalledTimes(1));
-    expect(confirm).not.toHaveBeenCalled();
+    expect(confirm).toHaveBeenCalledTimes(1);
     confirm.mockRestore();
   });
 
