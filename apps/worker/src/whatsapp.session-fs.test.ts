@@ -67,6 +67,8 @@ interface Sock {
 const socks: Sock[] = [];
 /** Snapshot do diretório no instante em que o novo connect lê a sessão. */
 const dirAtAuthLoad: string[][] = [];
+/** Quando definido, o saveCreds espera esta promessa antes de gravar (gravação diferida). */
+let saveCredsGate: Promise<void> | undefined;
 let beforeAuthLoad: (() => Promise<void>) | undefined;
 
 vi.mock("@whiskeysockets/baileys", () => ({
@@ -89,7 +91,10 @@ vi.mock("@whiskeysockets/baileys", () => ({
     dirAtAuthLoad.push(readdirSync(dir));
     return {
       state: {},
-      saveCreds: async () => writeFile(join(dir, "creds.json"), '{"old":true}'),
+      saveCreds: async () => {
+        if (saveCredsGate) await saveCredsGate;
+        await writeFile(join(dir, "creds.json"), '{"old":true}');
+      },
     };
   },
 }));
@@ -109,6 +114,7 @@ beforeEach(() => {
   socks.length = 0;
   dirAtAuthLoad.length = 0;
   beforeAuthLoad = undefined;
+  saveCredsGate = undefined;
   for (const e of readdirSync(sessionDir)) {
     // limpa o que sobrou de teste anterior
     require("node:fs").rmSync(join(sessionDir, e), {
@@ -187,6 +193,23 @@ describe("repareamento — limpeza real da Sessão", () => {
     await worker.requestReconnect();
 
     expect(endChamadoAntesDaLimpeza).toBe(true);
+    expect(readdirSync(sessionDir)).toEqual([]);
+  });
+
+  it("saveCreds JÁ em andamento antes do repareamento não recria creds.json depois da limpeza", async () => {
+    seedSession();
+    const worker = await openWorker();
+    let release!: () => void;
+    saveCredsGate = new Promise<void>((r) => (release = r));
+    // gravação começa com a generation ainda válida e fica pendurada
+    socks[0]!.handlers["creds.update"]!();
+
+    // libera no meio do repareamento (depois do logout/limpeza que não esperou)
+    setTimeout(release, 10);
+    await worker.requestReconnect();
+    await new Promise((r) => setTimeout(r, 60)); // dá tempo da gravação atrasada terminar
+
+    expect(dirAtAuthLoad[1]).toEqual([]);
     expect(readdirSync(sessionDir)).toEqual([]);
   });
 });

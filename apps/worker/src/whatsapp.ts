@@ -78,6 +78,8 @@ interface MonitoredGroup {
 
 /** Tempo máximo esperando o logout do WhatsApp no repareamento. */
 const LOGOUT_TIMEOUT_MS = 10_000;
+/** Teto da espera por gravações de credenciais pendentes antes de limpar a Sessão. */
+const CRED_WRITE_DRAIN_TIMEOUT_MS = 5_000;
 
 /**
  * Worker WhatsApp (singleton — ADR-0004). Mantém UMA conexão Baileys, aplica o filtro
@@ -90,6 +92,8 @@ const LOGOUT_TIMEOUT_MS = 10_000;
 export class WhatsAppWorker {
   private sock: WASocket | null = null;
   private generation = 0;
+  /** Gravações de credenciais em andamento (drenadas antes de apagar a Sessão no repareamento). */
+  private readonly pendingCredWrites = new Set<Promise<void>>();
   private monitored = new Map<string, MonitoredGroup>();
   private readonly dedup = new Map<string, number>();
   private readonly telegram = new TelegramNotifier();
@@ -207,7 +211,12 @@ export class WhatsAppWorker {
 
     // Filtrado por generation: creds.update de socket obsoleto não ressuscita a Sessão apagada.
     sock.ev.on('creds.update', () => {
-      if (gen === this.generation) void saveCreds();
+      if (gen !== this.generation) return;
+      // Rastreia a gravação: o repareamento espera as pendentes antes de apagar a Sessão.
+      const p: Promise<void> = saveCreds()
+        .catch((err) => console.warn('[worker] falha ao salvar credenciais:', err))
+        .finally(() => this.pendingCredWrites.delete(p));
+      this.pendingCredWrites.add(p);
     });
     sock.ev.on('connection.update', (u) => {
       if (gen === this.generation) void this.onConnectionUpdate(u);
@@ -263,6 +272,18 @@ export class WhatsAppWorker {
     // Sempre encerra o socket antigo ANTES de apagar a Sessão (logout ok, erro ou timeout):
     // nada do socket velho pode regravar creds.json depois da limpeza.
     this.teardownSocket();
+    // Um saveCreds já iniciado não é barrado pelo filtro de generation: espera terminar
+    // (com teto) para não recriar creds.json depois da limpeza.
+    if (this.pendingCredWrites.size > 0) {
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled([...this.pendingCredWrites]),
+        new Promise<void>((resolve) => {
+          drainTimer = setTimeout(resolve, CRED_WRITE_DRAIN_TIMEOUT_MS);
+        }),
+      ]);
+      if (drainTimer) clearTimeout(drainTimer);
+    }
     try {
       await this.clearSession();
     } catch (err) {
