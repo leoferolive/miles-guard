@@ -48,6 +48,7 @@ Requisitos: **Node ≥ 20**, **pnpm ≥ 9**, Docker (para o Postgres).
 
 ```bash
 pnpm install
+pnpm build                                    # gera o dist/ das libs (packages/*), exigido pelos apps
 cp .env.example .env                          # ajuste DATABASE_URL, Telegram etc.
 set -a; source .env; set +a                   # exporta o .env da raiz no shell (ver nota abaixo)
 docker compose up -d postgres                 # Postgres 17 em localhost:5432 (nossoradar/nossoradar)
