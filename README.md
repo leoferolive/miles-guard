@@ -58,7 +58,8 @@ pnpm dev                                      # worker + api + web (Vite em http
 
 > O `.env` da raiz **não é carregado sozinho**: `@nossoradar/db` exige `DATABASE_URL` já no import (antes do
 > `dotenv` de cada app), e cada processo roda na pasta do seu pacote. Por isso exporte as variáveis no shell
-> (`set -a; source .env; set +a`) antes de `db:migrate`/`pnpm dev`.
+> (`set -a; source .env; set +a`) antes de `db:migrate`/`pnpm dev`. O turbo roda em modo `strict` e só repassa aos
+> apps as variáveis listadas em `passThroughEnv` da tarefa `dev` (`turbo.json`) — variável nova de app entra lá também.
 
 Em dev, o login aceita o `AUTH_EMAIL` configurado com a senha `dev` **se `AUTH_PASSWORD_HASH` não estiver definida**
 (remova ou comente a linha no `.env`; definida **vazia**, o default não se aplica e o login dá 401). Ou gere um hash:
