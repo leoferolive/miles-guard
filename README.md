@@ -54,7 +54,9 @@ pnpm -C packages/db db:migrate                # aplica as migrations
 pnpm dev                                      # worker + api + web (Vite em http://localhost:5173)
 ```
 
-Em dev, o login aceita o `AUTH_EMAIL` configurado com a senha `dev` (quando `AUTH_PASSWORD_HASH` está vazio).
+Em dev, o login aceita o `AUTH_EMAIL` configurado com a senha `dev` **se `AUTH_PASSWORD_HASH` não estiver definida**
+(remova ou comente a linha no `.env`; definida **vazia**, o default não se aplica e o login dá 401). Ou gere um hash:
+`node -e "console.log(require('bcryptjs').hashSync(process.argv[1],10))" 'SUASENHA'`.
 Abra **Conexão** no Painel e escaneie o QR em *WhatsApp → Dispositivos conectados → Conectar dispositivo*.
 
 > ⚠️ Não rode um worker local pareado com a **mesma conta** de produção: duas conexões Baileys na mesma conta
