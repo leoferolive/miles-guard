@@ -111,8 +111,12 @@ NOTIFY history_search_requested;   -- todos os grupos monitorados, defaults (40 
   O botão faz **logout + limpa a Sessão do PVC + novo QR** (exige escanear de novo), sempre com confirmação, e
   aparece também com a sessão `connected`, para curar sessão "conectada mas surda". Reinícios normais
   reconectam pela Sessão do PVC, **sem novo QR**.
-- **Sessão "conectada mas surda"**: status `connected`, mas zero `recebida em`/eventos do Baileys por horas (visto em
-  09/12/2026 após um `statusCode=428`). Reinício não resolve; **reparear** (botão "Gerar novo QR") resolve.
+- **Sessão "conectada mas surda"**: status `connected`, mas zero `recebida em … type=notify` por horas; só chegam
+  lotes `type=append` (horas atrasados) logo após reconexões, e `Stream Errored (ack)` com
+  `<ack class="status" type="media">` derruba a conexão a cada ~50 min. Causa (11/12/2026): o WhatsApp passou a
+  mandar status/stories como stanza `<status>`; o Baileys ≤ 7.0.0 não dava ack e o servidor **retinha toda entrega
+  ao vivo** (Baileys PR #2958, corrigido na 7.0.1+; usamos 7.2.0). Reparear só aliviava temporariamente. Se voltar,
+  procure esse `Stream Errored (ack)` antes de reparear.
 - **Grupo específico não entrega** (outros sim): o remetente ainda não enviou a chave do grupo
   (`senderKeyDistributionMessage`) ao dispositivo vinculado — costuma vir na próxima postagem dele após o pareamento.
 - **Nome no Painel ≠ nome no WhatsApp**: o filtro é por **JID**; `monitored_groups.name` pode ficar desatualizado
